@@ -29,9 +29,19 @@ class DriverAdapter(private val driverViewModel: DriverViewModel) :
             binding.apply {
                 radioButton.isChecked = model.selected
                 root.setOnClickListener {
-                    selectItem(bindingAdapterPosition) {
-                        driverViewModel.onDriverSelected(it)
+                    val position = bindingAdapterPosition
+                    val onSelected = { selected: Int ->
+                        driverViewModel.onDriverSelected(selected)
                         driverViewModel.showClearButton(!StringSetting.DRIVER_PATH.global)
+                    }
+                    // When the saved path matches no entry nothing is checked, but the selection
+                    // index still rests on an entry and selectItem ignores a tap there. Apply it.
+                    if (position == selectedItem && !model.selected) {
+                        model.onSelectionStateChanged(true)
+                        onItemChanged(position)
+                        onSelected(position)
+                    } else {
+                        selectItem(position, onSelected)
                     }
                 }
                 buttonDelete.setOnClickListener {

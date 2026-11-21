@@ -23,9 +23,11 @@ import org.yuzu.yuzu_emu.model.Driver.Companion.toDriver
 import org.yuzu.yuzu_emu.utils.GpuDriverHelper
 import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.utils.GpuDriverMetadata
+import org.yuzu.yuzu_emu.utils.Log
 import org.yuzu.yuzu_emu.utils.DirectoryInitialization
 import org.yuzu.yuzu_emu.utils.NativeConfig
 import java.io.File
+import java.util.Collections
 
 class DriverViewModel : ViewModel() {
     private val _areDriversLoading = MutableStateFlow(false)
@@ -64,6 +66,10 @@ class DriverViewModel : ViewModel() {
     private val _shouldShowDriverShaderDialog = MutableStateFlow(false)
     val shouldShowDriverShaderDialog: StateFlow<Boolean> get() = _shouldShowDriverShaderDialog
 
+    // The saved driver file that could not be used at the last launch, until its warning is shown.
+    private val _missingDriverPath = MutableStateFlow<String?>(null)
+    val missingDriverPath: StateFlow<String?> get() = _missingDriverPath
+
     init {
         updateDriverList()
         updateDriverNameForGame(null)
@@ -80,12 +86,15 @@ class DriverViewModel : ViewModel() {
     }
 
     fun updateDriverList() {
-        val selectedDriver = GpuDriverHelper.customDriverSettingData
+        // Select by the saved path, not by metadata: a saved path that points elsewhere (a missing
+        // file, or a copy of a listed driver in another folder) must not check a listed entry, or
+        // tapping that entry would do nothing and the path could not be changed here.
+        val savedDriverPath = StringSetting.DRIVER_PATH.getString()
         val systemDriverData = GpuDriverHelper.getSystemDriverInfo()
         val systemDriverTitle = YuzuApplication.appContext.getString(R.string.system_gpu_driver)
         val newDriverList = mutableListOf(
             Driver(
-                selectedDriver == GpuDriverMetadata(),
+                savedDriverPath.isEmpty(),
                 systemDriverTitle,
                 //systemDriverData?.get(0) ?: "",
                 NativeLibrary.getVulkanDriverVersion().takeIf { !it.isNullOrEmpty() } ?: systemDriverTitle,
@@ -93,7 +102,7 @@ class DriverViewModel : ViewModel() {
             )
         )
         driverData.forEach {
-            newDriverList.add(it.second.toDriver(it.second == selectedDriver))
+            newDriverList.add(it.second.toDriver(isSameFile(it.first, savedDriverPath)))
         }
         _driverList.value = newDriverList
         previousDriverPath = StringSetting.DRIVER_PATH.getString()
@@ -219,8 +228,17 @@ class DriverViewModel : ViewModel() {
     fun onLaunchGame() {
         _isDriverReady.value = false
 
-        val selectedDriverFile = File(StringSetting.DRIVER_PATH.getString())
+        val savedDriverPath = StringSetting.DRIVER_PATH.getString()
+        val selectedDriverFile = File(savedDriverPath)
         val selectedDriverMetadata = GpuDriverHelper.customDriverSettingData
+        // A saved driver that is missing, unreadable or not a valid driver zip has empty metadata,
+        // and the launch then falls back to the system driver. Say so instead of starting on
+        // another driver silently.
+        if (savedDriverPath.isNotEmpty() &&
+            (selectedDriverMetadata.name == null || !selectedDriverFile.canRead())
+        ) {
+            warnMissingDriver(savedDriverPath)
+        }
         if (GpuDriverHelper.installedCustomDriverData == selectedDriverMetadata) {
             setDriverReady()
             return
@@ -235,13 +253,40 @@ class DriverViewModel : ViewModel() {
                 }
 
                 if (selectedDriverFile.exists()) {
-                    GpuDriverHelper.installCustomDriver(selectedDriverFile)
+                    // A failed unzip leaves the system driver installed.
+                    if (!GpuDriverHelper.installCustomDriver(selectedDriverFile)) {
+                        warnMissingDriver(selectedDriverFile.path)
+                    }
                 } else {
                     GpuDriverHelper.installDefaultDriver()
                 }
                 setDriverReady()
             }
         }
+    }
+
+    private fun warnMissingDriver(path: String) {
+        Log.warning(
+            "[GpuDriver] Saved GPU driver is missing, unreadable or failed to install: $path; " +
+                "using the system driver"
+        )
+        if (path !in warnedMissingDriverPaths) {
+            _missingDriverPath.value = path
+        }
+    }
+
+    private fun isSameFile(listed: String, saved: String): Boolean {
+        if (saved.isEmpty()) {
+            return false
+        }
+        return listed == saved || runCatching {
+            File(listed).canonicalPath == File(saved).canonicalPath
+        }.getOrDefault(false)
+    }
+
+    fun onMissingDriverWarningShown() {
+        _missingDriverPath.value?.let { warnedMissingDriverPaths.add(it) }
+        _missingDriverPath.value = null
     }
 
     fun updateDriverNameForGame(game: Game?) {
@@ -274,5 +319,12 @@ class DriverViewModel : ViewModel() {
     private fun setDriverReady() {
         _isDriverReady.value = true
         updateName()
+    }
+
+    companion object {
+        // One warning per missing path for the life of the app process; the log line repeats at
+        // each launch.
+        private val warnedMissingDriverPaths: MutableSet<String> =
+            Collections.synchronizedSet(mutableSetOf<String>())
     }
 }
