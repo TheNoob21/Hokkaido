@@ -559,10 +559,12 @@
     <string-array name="ootAntiAliasingNames">
         <item>@string/oot_anti_aliasing_game</item>
         <item>@string/oot_anti_aliasing_no_sharpening</item>
+        <item>@string/oot_anti_aliasing_sgsr2</item>
     </string-array>
     <integer-array name="ootAntiAliasingValues">
         <item>0</item>
         <item>1</item>
+        <item>2</item>
     </integer-array>
 
     <string-array name="framesAheadNames">

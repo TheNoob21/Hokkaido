@@ -1208,7 +1208,8 @@
     <string name="frames_ahead_off">Off</string>
     <string name="frames_ahead_on">On</string>
     <string name="oot_anti_aliasing">Ocarina of Time anti-aliasing</string>
-    <string name="oot_anti_aliasing_description">No sharpening skips the game\'s anti-aliasing network, which is slow on phones, and shows the image without its strong sharpening.</string>
+    <string name="oot_anti_aliasing_description">No sharpening skips the game\'s anti-aliasing network, which is slow on phones, and shows the image without its strong sharpening. SGSR2 (experimental) is temporal anti-aliasing: it can be much slower, may ghost moving actors, and uses No sharpening when it cannot match the scene depth and camera.</string>
+    <string name="oot_anti_aliasing_sgsr2">SGSR2 (experimental)</string>
     <string name="oot_anti_aliasing_game">Game</string>
     <string name="oot_anti_aliasing_no_sharpening">No sharpening</string>
     <string name="scene_memory_cap">Limit memory during scene loads</string>
