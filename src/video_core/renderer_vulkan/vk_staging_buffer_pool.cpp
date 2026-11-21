@@ -19,6 +19,7 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/renderer_vulkan/mesh_buffer_lifetime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -147,6 +148,33 @@ void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
     it->deferred = false;
 }
 
+StagingBufferPool::StagingBuffer* StagingBufferPool::FindEntry(const StagingBufferRef& ref) {
+    if (!ref.buffer || ref.buffer == *stream_buffer || ref.log2_level >= NUM_LEVELS) {
+        return nullptr;
+    }
+    for (StagingBuffer& entry : GetCache(ref.usage)[ref.log2_level].entries) {
+        if (entry.index == ref.index && *entry.buffer == ref.buffer) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+void StagingBufferPool::SetMeshHeld(const StagingBufferRef& ref, bool held) {
+    if (StagingBuffer* const entry = FindEntry(ref)) {
+        entry->mesh_held = held;
+        if (!held) {
+            MeshBufferLifetime::TouchTick(entry->tick, entry->deferred, scheduler.CurrentTick());
+        }
+    }
+}
+
+void StagingBufferPool::Touch(const StagingBufferRef& ref) {
+    if (StagingBuffer* const entry = FindEntry(ref)) {
+        MeshBufferLifetime::TouchTick(entry->tick, entry->deferred, scheduler.CurrentTick());
+    }
+}
+
 void StagingBufferPool::TickFrame() {
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
 
@@ -228,7 +256,19 @@ StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage us
             pooled += u64{cache[level].entries.size()} << level;
         }
         if (pooled + size > MaxPooledBytes) {
+            const u64 submitted = scheduler.CurrentTick();
             scheduler.Finish();
+            // Callers can still hold buffers from the recording Finish just submitted. Protect
+            // all caches before the next reuse search or idle-entry erase.
+            for (StagingBuffersCache* held :
+                 {&device_local_cache, &upload_cache, &download_cache}) {
+                for (StagingBuffers& level : *held) {
+                    for (StagingBuffer& entry : level.entries) {
+                        MeshBufferLifetime::RetickAfterFinish(entry.tick, entry.deferred, submitted,
+                                                              scheduler.CurrentTick());
+                    }
+                }
+            }
             if (const std::optional<StagingBufferRef> ref =
                     TryGetReservedBuffer(size, usage, deferred)) {
                 return *ref;
@@ -237,7 +277,8 @@ StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage us
                 auto& entries = cache[level].entries;
                 const size_t old_size = entries.size();
                 std::erase_if(entries, [this](const StagingBuffer& entry) {
-                    return !entry.deferred && scheduler.IsFree(entry.tick);
+                    return MeshBufferLifetime::CanRecycle(entry.deferred, entry.mesh_held,
+                                                          scheduler.IsFree(entry.tick));
                 });
                 if (VideoCommon::Nx2Profile::Enabled() && entries.size() < old_size) {
                     g_staging_bytes.fetch_sub(u64{old_size - entries.size()} << level);
@@ -256,7 +297,8 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
     StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];
 
     const auto is_free = [this](const StagingBuffer& entry) {
-        return !entry.deferred && scheduler.IsFree(entry.tick);
+        return MeshBufferLifetime::CanRecycle(entry.deferred, entry.mesh_held,
+                                              scheduler.IsFree(entry.tick));
     };
     auto& entries = cache_level.entries;
     const auto hint_it = entries.begin() + cache_level.iterate_index;
@@ -360,7 +402,7 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     if (&cache == &upload_cache && log2 <= KeepMaxLog2) {
         size_t idle = 0;
         std::erase_if(entries, [this, &idle](const StagingBuffer& entry) {
-            return scheduler.IsFree(entry.tick) && ++idle > KeepPerLevel;
+            return !entry.mesh_held && scheduler.IsFree(entry.tick) && ++idle > KeepPerLevel;
         });
         staging.delete_index = 0;
         if (staging.iterate_index > entries.size()) {
@@ -370,7 +412,7 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     }
 
     const auto is_deletable = [this](const StagingBuffer& entry) {
-        return scheduler.IsFree(entry.tick);
+        return !entry.mesh_held && scheduler.IsFree(entry.tick);
     };
     const size_t begin_offset = staging.delete_index;
     const size_t end_offset = (std::min)(begin_offset + deletions_per_tick, old_size);

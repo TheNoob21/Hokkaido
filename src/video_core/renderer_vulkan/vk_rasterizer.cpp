@@ -49,6 +49,7 @@
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+#include "video_core/renderer_vulkan/mesh_buffer_lifetime.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
@@ -913,6 +914,40 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     // dispatch and drawn as groups * vertices-per-group triangle list vertices.
     mesh_emulation_groups = 0;
     mesh_emulation_vertices_per_group = 0;
+    // Configure may submit and request more staging before the draw is recorded, so a buffer
+    // requested here could be handed out again while the draw still needs it. The buffers are
+    // held (excluded from every pool reuse and erase path) until the end of the draw, including
+    // failed draws, and stamped with the tick that records the draw.
+    std::array<StagingBufferRef, 3> emulation_staging{};
+    size_t emulation_staging_count{};
+    const auto hold_emulation_buffer = [&](const StagingBufferRef& ref) {
+        staging_pool.SetMeshHeld(ref, true);
+        emulation_staging[emulation_staging_count++] = ref;
+    };
+    SCOPE_EXIT {
+        for (size_t i = 0; i < emulation_staging_count; ++i) {
+            staging_pool.SetMeshHeld(emulation_staging[i], false);
+        }
+    };
+    bool mesh_probe_this_draw{};
+    bool task_probe_this_draw{};
+    const auto keep_emulation_buffers = [&] {
+        for (size_t i = 0; i < emulation_staging_count; ++i) {
+            staging_pool.Touch(emulation_staging[i]);
+        }
+        const u64 tick = scheduler.CurrentTick();
+        if (emulated_mesh && pipeline->MeshEmulationHasTask() &&
+            mesh_arena_current < mesh_arenas.size()) {
+            mesh_arenas[mesh_arena_current].tick =
+                (std::max)(mesh_arenas[mesh_arena_current].tick, tick);
+        }
+        if (mesh_probe_this_draw) {
+            mesh_probe.tick = tick;
+        }
+        if (task_probe_this_draw) {
+            mesh_task_probe.tick = tick;
+        }
+    };
     if (emulated_mesh) {
         // The same group count the native path hands vkCmdDrawMeshTasksEXT (MakeDrawParams:
         // the index count for indexed draws), within the device's dispatch limit.
@@ -959,17 +994,6 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         const u64 block_bytes{pipeline->MeshEmulationBlockBytes()};
         StagingBufferRef output{};
         u64 bytes{};
-        if (has_task) {
-            const MeshArena& arena{AcquireMeshArena()};
-            bytes = arena.size;
-            pipeline->SetMeshEmulationOutput(*arena.buffer, 0, bytes, groups);
-        } else {
-            bytes = (std::max)(u64{groups} * block_bytes, u64{4});
-            output = staging_pool.Request(bytes, probe_draw ? MemoryUsage::Download
-                                                            : MemoryUsage::DeviceLocal);
-            pipeline->SetMeshEmulationOutput(output.buffer, output.offset, bytes, groups);
-        }
-        mesh_emulation_indirect = {};
         if (mesh_task_probe.pending && scheduler.IsFree(mesh_task_probe.tick)) {
             mesh_task_probe.pending = false;
             std::array<u32, Shader::Backend::SPIRV::MESH_EMULATION_ARGS_WORDS> words{};
@@ -982,38 +1006,61 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                      words[Shader::Backend::SPIRV::MESH_EMULATION_ARGS_BASE],
                      mesh_task_probe.capacity);
         }
-        if (has_task && groups != 0) {
-            const bool task_probe{probe && !mesh_task_probe.pending &&
+        mesh_emulation_indirect = {};
+        if (has_task) {
+            // The task payload, offsets and arguments share one request, in disjoint aligned
+            // ranges, so no staging request after the arena's can finish the tick it was
+            // acquired with.
+            const bool task_probe{groups != 0 && probe && !mesh_task_probe.pending &&
                                   render_trace_frame % 60 == 0};
-            const auto request = [&](u64 size, MemoryUsage usage = MemoryUsage::DeviceLocal) {
-                size = (std::max)(size, u64{16});
-                const StagingBufferRef ref{staging_pool.Request(size, usage)};
-                return std::make_pair(GraphicsPipeline::MeshEmulationBuffer{ref.buffer, ref.offset,
-                                                                            size},
-                                      ref.mapped_span.subspan(
-                                          (std::min)(ref.offset, u64{ref.mapped_span.size()})));
-            };
-            const auto payload{
-                request(u64{groups} * pipeline->MeshEmulationPayloadStride() * 4).first};
-            const auto offsets{request(u64{groups} * 4).first};
             constexpr u64 args_bytes{Shader::Backend::SPIRV::MESH_EMULATION_ARGS_WORDS * 4};
-            const auto [args, args_span] =
-                request(args_bytes, task_probe ? MemoryUsage::Download : MemoryUsage::DeviceLocal);
-            const u32 capacity_words{static_cast<u32>(
-                (std::min)(bytes / 4, u64{(std::numeric_limits<u32>::max)()}))};
-            if (task_probe && args_span.size() >= args_bytes) {
-                mesh_task_probe = {
-                    .args = args_span,
-                    .tick = scheduler.CurrentTick(),
-                    .tasks = groups,
-                    .capacity = capacity_words,
-                    .pending = true,
-                };
+            const auto layout{MeshBufferLifetime::MakeTaskLayout(
+                groups, pipeline->MeshEmulationPayloadStride(), device.GetStorageBufferAlignment(),
+                args_bytes, (std::min)(u64{device.GetMaxStorageBufferRange()}, u64{1} << 30))};
+            if (!layout && groups != 0) {
+                report_failure("mesh emulation task buffers exceed range");
+                return;
             }
-            const MeshArena& arena{mesh_arenas[mesh_arena_current]};
-            pipeline->SetMeshEmulationTaskBuffers(
-                payload, offsets, args, {*arena.counter, 0, sizeof(u32)}, capacity_words);
-            mesh_emulation_indirect = {args.buffer, args.offset};
+            StagingBufferRef task_ref{};
+            if (groups != 0) {
+                task_ref = staging_pool.Request(
+                    layout->total, task_probe ? MemoryUsage::Download : MemoryUsage::DeviceLocal);
+                hold_emulation_buffer(task_ref);
+            }
+            const MeshArena& arena{AcquireMeshArena()};
+            bytes = arena.size;
+            pipeline->SetMeshEmulationOutput(*arena.buffer, 0, bytes, groups);
+            if (groups != 0) {
+                const auto sub = [&](u64 offset, u64 size) {
+                    return GraphicsPipeline::MeshEmulationBuffer{task_ref.buffer,
+                                                                 task_ref.offset + offset, size};
+                };
+                const auto payload{sub(0, layout->payload_bytes)};
+                const auto offsets{sub(layout->offsets_start, layout->offsets_bytes)};
+                const auto args{sub(layout->args_start, args_bytes)};
+                const u32 capacity_words{static_cast<u32>(
+                    (std::min)(bytes / 4, u64{(std::numeric_limits<u32>::max)()}))};
+                const u64 args_start{task_ref.offset + layout->args_start};
+                if (task_probe && task_ref.mapped_span.size() >= args_start + args_bytes) {
+                    mesh_task_probe = {
+                        .args = task_ref.mapped_span.subspan(args_start, args_bytes),
+                        .tick = scheduler.CurrentTick(),
+                        .tasks = groups,
+                        .capacity = capacity_words,
+                        .pending = true,
+                    };
+                    task_probe_this_draw = true;
+                }
+                pipeline->SetMeshEmulationTaskBuffers(
+                    payload, offsets, args, {*arena.counter, 0, sizeof(u32)}, capacity_words);
+                mesh_emulation_indirect = {args.buffer, args.offset};
+            }
+        } else {
+            bytes = (std::max)(u64{groups} * block_bytes, u64{4});
+            output = staging_pool.Request(bytes, probe_draw ? MemoryUsage::Download
+                                                            : MemoryUsage::DeviceLocal);
+            hold_emulation_buffer(output);
+            pipeline->SetMeshEmulationOutput(output.buffer, output.offset, bytes, groups);
         }
         if (probe_draw && output.mapped_span.size() >= output.offset + bytes) {
             const MeshEmulationSetup& setup{*pipeline->MeshEmulation()};
@@ -1030,6 +1077,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                 .position_lines = setup.position_lines,
                 .pending = true,
             };
+            mesh_probe_this_draw = true;
         } else if (probe_draw && output.mapped_span.empty()) {
             static bool warned{};
             if (!warned) {
@@ -1084,6 +1132,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
     }
 
+    keep_emulation_buffers();
 #ifdef EGLANTINE_STREAMLINE
     TrackOcarinaCamera();
     TrackOcarinaActor(pipeline->ShaderHashes()[1], is_indexed, is_indirect);
@@ -1140,6 +1189,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         trace_draw_hashes = {pipeline->ShaderHashes()[1], pipeline->ShaderHashes()[5]};
         draw_func();
     }
+    keep_emulation_buffers();
     submitted = true;
 #ifdef EGLANTINE_STREAMLINE
     constexpr u64 final_vertex = 0x16aff33d999f993fULL;
