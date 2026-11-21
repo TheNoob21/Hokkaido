@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <jni.h>
+#include <sys/prctl.h>
 
 #include "applets/software_keyboard.h"
 #include "applets/web_browser.h"
 #include "common/android/id_cache.h"
 #include "common/assert.h"
 #include "common/fs/fs_android.h"
+#include "common/thread.h"
 #include "video_core/rasterizer_interface.h"
 #include "common/android/multiplayer/multiplayer.h"
 #include <network/network.h>
@@ -108,7 +110,21 @@ namespace Common::Android {
             OwnedEnv() {
                 status = s_java_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
                 if (status == JNI_EDETACHED)
-                    s_java_vm->AttachCurrentThread(&env, nullptr);
+                    Attach();
+            }
+
+            // Attached without a name, ART names the thread "Thread-N" (java.lang.Thread's
+            // default) and renames the native thread to it: the pipeline workers call the disk
+            // cache progress callback, so they showed as "Thread-7"/"Thread-8" in logs and traces.
+            // Attach with the name the thread has.
+            void Attach() {
+                char name[16]{};
+                JavaVMAttachArgs args{JNI_VERSION_1_6, nullptr, nullptr};
+                if (prctl(PR_GET_NAME, reinterpret_cast<unsigned long>(name), 0, 0, 0) == 0 &&
+                    name[0] != '\0') {
+                    args.name = name;
+                }
+                s_java_vm->AttachCurrentThread(&env, args.name != nullptr ? &args : nullptr);
             }
 
             ~OwnedEnv() {
@@ -120,6 +136,12 @@ namespace Common::Android {
             JNIEnv *env = nullptr;
         } owned;
         return owned.env;
+    }
+
+    void NameJniPivotThread() {
+        // These short-lived threads had no name of their own: they kept their creator's (a guest
+        // core's) and, once attached, became "Thread-N".
+        Common::SetCurrentThreadName("JNIPivot");
     }
 
     jclass GetNativeLibraryClass() {

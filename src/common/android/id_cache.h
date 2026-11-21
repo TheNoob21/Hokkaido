@@ -13,6 +13,8 @@ namespace Common::Android {
 
 void Initialize(JavaVM* vm, JNIEnv *env);
 JNIEnv* GetEnvForThread();
+/// Names the calling JNI pivot thread "JNIPivot".
+void NameJniPivotThread();
 
 /**
  * Starts a new thread to run JNI. Intended to be used when you must run JNI from a fiber.
@@ -24,6 +26,7 @@ JNIEnv* GetEnvForThread();
 template <typename T = void>
 T RunJNIOnFiber(const std::function<T(JNIEnv*)>& work) {
     std::future<T> j_result = std::async(std::launch::async, [&] {
+        NameJniPivotThread();
         auto env = GetEnvForThread();
         return work(env);
     });
