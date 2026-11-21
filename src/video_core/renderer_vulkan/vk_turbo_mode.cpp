@@ -158,6 +158,9 @@ void TurboMode::Run(std::stop_token stop_token) {
 #ifdef ARCHITECTURE_arm64
         adrenotools_set_turbo(true);
 #endif
+        // Refresh the request once a second. Without this pause, the wait below returns at once
+        // while submissions are recent, so this thread spins on the ioctl at 100% of a core.
+        Common::StoppableTimedWait(stop_token, std::chrono::seconds{1});
 #else
         // Reset the fence.
         fence.Reset();
