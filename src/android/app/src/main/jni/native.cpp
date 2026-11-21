@@ -210,6 +210,12 @@ int EmulationSession::ShadersBuilding() {
     return m_shaders_building;
 }
 
+void EmulationSession::SurfaceDestroyed() {
+    if (IsRunning() && m_window) {
+        m_window->OnSurfaceChanged(nullptr);
+    }
+}
+
 void EmulationSession::SurfaceChanged() {
     if (!IsRunning()) {
         return;
@@ -760,6 +766,9 @@ void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceChanged(JNIEnv* env, jobject i
 }
 
 void Java_org_yuzu_yuzu_1emu_NativeLibrary_surfaceDestroyed(JNIEnv* env, jobject instance) {
+    // Clear the renderer's window before releasing it, so a surface recreation on the present
+    // thread sees no window instead of a released pointer.
+    EmulationSession::GetInstance().SurfaceDestroyed();
     if (auto* native_window = EmulationSession::GetInstance().NativeWindow(); native_window) {
         ANativeWindow_release(native_window);
     }

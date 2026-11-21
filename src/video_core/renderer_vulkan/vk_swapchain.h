@@ -49,6 +49,9 @@ public:
         return !swapchain || IsSubOptimal() || NeedsPresentModeUpdate();
     }
 
+    /// Destroys the swapchain; the caller must make sure the GPU no longer uses it.
+    void Destroy();
+
     bool IsCreated() const {
         return static_cast<bool>(swapchain);
     }
@@ -119,8 +122,6 @@ private:
     void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
     void CreateSemaphores();
     void CreateImageViews();
-
-    void Destroy();
 
     bool NeedsPresentModeUpdate() const;
 
