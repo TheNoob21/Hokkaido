@@ -396,14 +396,19 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     // swept every 64 frames, so after a pause each upload over 8 MiB (past the stream buffer's
     // regions) got a new dedicated allocation, written to for the first time (16 MiB on an
     // RTX 4080, idle system: 0.4 ms to create, 1.2 ms more for the first write).
-    // With scene_memory_cap, uploads of 16 MiB and up are freed as soon as they are idle.
-    const size_t KeepMaxLog2 = Settings::SceneMemoryCapEnabled() ? 23 : 25;
-    constexpr size_t KeepPerLevel = 2;
+    // With scene_memory_cap, uploads over 32 MiB are freed as soon as they are idle, and one idle
+    // 16 MiB and one 32 MiB upload buffer are kept (48 MiB at most): freeing them every frame made
+    // each large texture upload a new allocation whose pages fault on first write.
+    constexpr size_t KeepMaxLog2 = 25;
+    const size_t KeepPerLevel = Settings::SceneMemoryCapEnabled() && log2 >= 24 ? 1 : 2;
     if (&cache == &upload_cache && log2 <= KeepMaxLog2) {
         size_t idle = 0;
-        std::erase_if(entries, [this, &idle](const StagingBuffer& entry) {
+        std::erase_if(entries, [this, &idle, KeepPerLevel](const StagingBuffer& entry) {
             return !entry.mesh_held && scheduler.IsFree(entry.tick) && ++idle > KeepPerLevel;
         });
+        if (VideoCommon::Nx2Profile::Enabled() && entries.size() < old_size) {
+            g_staging_bytes.fetch_sub(u64{old_size - entries.size()} << log2);
+        }
         staging.delete_index = 0;
         if (staging.iterate_index > entries.size()) {
             staging.iterate_index = 0;
