@@ -4202,12 +4202,32 @@ bool Image::IsRescaled() const noexcept {
     return True(flags & ImageFlagBits::Rescaled);
 }
 
+namespace {
+#ifdef __ANDROID__
+/// After this many quick re-creations in a row the full-size image is kept: it is used every
+/// frame, and freeing and allocating it again each time costs more than the memory it saves.
+constexpr u8 KEEP_ORIGINAL_AFTER_RECREATIONS = 2;
+/// Only a re-creation this soon after the free counts; a later one starts the count again.
+constexpr auto QUICK_RECREATION = std::chrono::milliseconds{500};
+/// A kept full-size image that has not been needed (re-created or scaled down to) for this long is
+/// freed again, so a target that stops changing scale gives the memory back.
+constexpr auto KEEP_ORIGINAL_IDLE = std::chrono::seconds{10};
+#endif
+} // namespace
+
 bool Image::ScaleUp(bool ignore) {
     const auto& resolution = runtime->resolution;
     if (!resolution.active) {
         return false;
     }
     if (True(flags & ImageFlagBits::Rescaled)) {
+#ifdef __ANDROID__
+        // Render targets come here on every bind while they stay scaled: this frees a kept
+        // full-size image once it is no longer needed.
+        if (original_recreations >= KEEP_ORIGINAL_AFTER_RECREATIONS && original_image) {
+            FreeOriginalIfDownscaled();
+        }
+#endif
         return false;
     }
     ASSERT(info.type != ImageType::Linear);
@@ -4275,6 +4295,14 @@ void Image::FreeOriginalIfDownscaled() {
         guest_size_bytes < (u64{4} << 20)) {
         return;
     }
+    // An image that keeps coming back to full size is used every frame: keep it while it is
+    // needed, and free it again once it has not been for KEEP_ORIGINAL_IDLE.
+    if (original_recreations >= KEEP_ORIGINAL_AFTER_RECREATIONS) {
+        if (std::chrono::steady_clock::now() - original_needed_at < KEEP_ORIGINAL_IDLE) {
+            return;
+        }
+        original_recreations = 0;
+    }
     if (ENABLE_MSAA_RESOLVE_CONSUME) {
         runtime->EraseResolveShadow(*original_image);
     }
@@ -4293,10 +4321,19 @@ void Image::FreeOriginalIfDownscaled() {
     }
     runtime->DeferImageFree(std::move(freed));
     original_image = vk::Image{};
+    original_freed_at = std::chrono::steady_clock::now();
 #endif
 }
 
 void Image::RecreateOriginal() {
+#ifdef __ANDROID__
+    const auto now = std::chrono::steady_clock::now();
+    if (original_recreations < KEEP_ORIGINAL_AFTER_RECREATIONS) {
+        const bool quick = now - original_freed_at < QUICK_RECREATION;
+        original_recreations = quick ? static_cast<u8>(original_recreations + 1) : u8{0};
+    }
+    original_needed_at = now;
+#endif
     original_image = MakeImage(runtime->device, runtime->memory_allocator,
                                TrimmedHostInfo(runtime->device, info, host_level_offset),
                                runtime->ViewFormats(info.format),
@@ -4347,6 +4384,10 @@ bool Image::ScaleDown(bool ignore) {
         RecreateOriginal();
         ignore = false;
     }
+#ifdef __ANDROID__
+    // A kept full-size image is still in use (FreeOriginalIfDownscaled).
+    original_needed_at = std::chrono::steady_clock::now();
+#endif
     flags &= ~ImageFlagBits::Rescaled;
     current_image = &Image::original_image;
     if (ignore) {

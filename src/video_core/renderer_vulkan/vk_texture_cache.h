@@ -705,6 +705,12 @@ private:
 
     vk::Image original_image;
     vk::Image scaled_image;
+    /// Quick re-creations of the freed full-size image in a row; at the limit it is kept (Android).
+    u8 original_recreations{};
+    /// When the full-size image was last freed (Android).
+    std::chrono::steady_clock::time_point original_freed_at{};
+    /// When the full-size image was last needed: re-created or scaled down to (Android).
+    std::chrono::steady_clock::time_point original_needed_at{};
 
     /// A downscaled render target keeps only its scaled image: frees the full-size one after a
     /// scale up, and makes it again (from the scaled contents) before a scale down.
