@@ -1012,13 +1012,18 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             return OpBitwiseAnd(U64, OpBitcast(U64, pointer_words), Constant(U64, ssbo_align_mask));
         }};
         const auto access{[&](size_t index, Id ssbo_addr, Id cond) {
+            const Id distance{OpISub(U64, addr, ssbo_addr)};
+            // SSBO ranges are at most u32-sized. Reject distant addresses before narrowing so they
+            // cannot wrap into a valid index; ordinary bounds remain robust accesses.
+            cond = OpLogicalAnd(U1, cond,
+                                OpULessThanEqual(U1, distance, Constant(U64, 0xffffffffULL)));
             const Id then_label{OpLabel()};
             const Id else_label{OpLabel()};
             OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
             OpBranchConditional(cond, then_label, else_label);
             AddLabel(then_label);
             const Id ssbo_id{ssbos[index].*ssbo_member};
-            const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, ssbo_addr))};
+            const Id ssbo_offset{OpUConvert(U32[1], distance)};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
             const Id ssbo_pointer{OpAccessChain(element_pointer, ssbo_id, zero, ssbo_index)};
             callback(ssbo_pointer, ssbo_id, ssbo_index);

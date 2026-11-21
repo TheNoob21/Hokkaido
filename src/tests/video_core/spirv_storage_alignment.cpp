@@ -193,3 +193,33 @@ TEST_CASE("Global vector accesses read words from the buffer the address falls i
         }
     }
 }
+
+TEST_CASE("Native global offsets stay representable before narrowing",
+          "[video_core][spirv][storage_alignment]") {
+    for (const bool aliasing : {false, true}) {
+        for (const u32 alignment : {4U, 16U}) {
+            Fixture fixture{aliasing, alignment};
+            auto& info = fixture.program.info;
+            info.uses_global_memory = info.uses_int64 = true;
+            info.native_global_bounds = true;
+            info.storage_buffers_descriptors = {{0, 0x100, 1, true}, {0, 0x110, 1, true}};
+            IR::IREmitter ir{fixture.block};
+            const auto address = ir.PackUint2x32(ir.CompositeConstruct(
+                ir.GetCbuf(ir.Imm32(0), ir.Imm32(0x40)), ir.GetCbuf(ir.Imm32(0), ir.Imm32(0x44))));
+            ir.WriteGlobal32(address, ir.LoadGlobal32(address));
+            ir.WriteGlobal64(address, ir.LoadGlobal64(address));
+            ir.WriteGlobal128(address, ir.LoadGlobal128(address));
+            fixture.block.AppendNewInst(
+                IR::Opcode::WriteStorage32,
+                {ir.Imm32(0), ir.Imm32(0x200), ir.GlobalAtomicIAdd(address, ir.Imm32(9))});
+            fixture.block.AppendNewInst(
+                IR::Opcode::WriteStorage32,
+                {ir.Imm32(0), ir.Imm32(0x204),
+                 ir.GlobalAtomicCompareExchange(address, ir.Imm32(9), ir.Imm32(23))});
+            const auto code =
+                fixture.Emit(std::string{"native-offset-"} + (aliasing ? "alias" : "words") +
+                             "-align" + std::to_string(alignment));
+            REQUIRE_FALSE(code.empty());
+        }
+    }
+}
