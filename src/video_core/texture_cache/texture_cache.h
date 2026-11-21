@@ -649,6 +649,9 @@ void TextureCache<P>::TickFrame() {
     sentenced_image_bytes[sentenced_image_index] = 0;
     sentenced_framebuffers.Tick();
     sentenced_image_view.Tick();
+    if constexpr (requires { runtime.IsFree(u64{}); }) {
+        oot_temporal_views.Collect([&](u64 tick) { return runtime.IsFree(tick); });
+    }
     TickAsyncDecode();
     TickAsyncUnswizzle();
     if (frame_tick % 600 == 0 && !uploaded_ranges.empty()) {
@@ -1715,6 +1718,71 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
         runtime.BlitImage(dst_framebuffer, dst_view, src_view, dst_region, src_region, copy.filter,
                           copy.operation);
     }
+    return true;
+}
+
+template <class P>
+bool TextureCache<P>::OotTemporalImages(
+    const Tegra::Engines::Fermi2D::Surface& dst, const Tegra::Engines::Fermi2D::Surface& src,
+    const Tegra::Engines::Fermi2D::Config& copy, const Tegra::Texture::TICEntry& depth,
+    const std::function<bool(ImageView&, ImageView&, ImageView&)>& record) {
+    const auto pair = GetBlitImages(dst, src, copy);
+    if (!pair)
+        return false;
+    has_deleted_images = false;
+    const ImageId depth_id = FindOrInsertImage(ImageInfo(depth), depth.Address(), RelaxedOptions{});
+    if (!depth_id || has_deleted_images)
+        return false;
+    const auto src_id = pair->src_id;
+    const auto dst_id = pair->dst_id;
+    runtime.FlushDeferredClear();
+    PrepareImage(src_id, false, false);
+    PrepareImage(depth_id, false, false);
+    PrepareImage(dst_id, true, false);
+    const auto rescaled = [&](ImageId id) {
+        return True(slot_images[id].flags & ImageFlagBits::Rescaled);
+    };
+    if (rescaled(src_id) || rescaled(dst_id) || rescaled(depth_id)) {
+        for (ImageId id : {src_id, dst_id, depth_id}) {
+            if (!rescaled(id) && ImageCanRescale(slot_images[id]))
+                ScaleUp(slot_images[id]);
+        }
+    }
+    if (rescaled(src_id) != rescaled(depth_id) || rescaled(src_id) != rescaled(dst_id))
+        return false;
+    for (ImageId id : {src_id, dst_id, depth_id}) {
+        const auto& info = slot_images[id].info;
+        if (info.num_samples != 1 || info.size.width != src.width ||
+            info.size.height != src.height || info.size.depth != 1)
+            return false;
+    }
+    const auto view = [&](ImageId id, GPUVAddr address, PixelFormat format) -> ImageViewId {
+        const auto base = slot_images[id].TryFindBase(address);
+        if (!base)
+            return {};
+        const SubresourceRange range{.base = *base, .extent = {1, 1}};
+        return FindOrEmplaceImageView(id, ImageViewInfo(ImageViewType::e2D, format, range));
+    };
+    const auto color_view = view(src_id, src.Address(), pair->src_format);
+    const auto depth_view = view(depth_id, depth.Address(), PixelFormat::D32_FLOAT);
+    const auto target_view = view(dst_id, dst.Address(), pair->dst_format);
+    if (!color_view || !depth_view || !target_view)
+        return false;
+    // Protect borrowed handles even if recording throws after emitting only the motion pass.
+    SCOPE_EXIT {
+        if constexpr (requires { runtime.CurrentTick(); }) {
+            const u64 tick = runtime.CurrentTick();
+            for (ImageId id : {src_id, dst_id, depth_id}) {
+                slot_images[id].oot_temporal_tick = tick;
+            }
+            for (ImageViewId id : {color_view, depth_view, target_view}) {
+                slot_image_views[id].oot_temporal_tick = tick;
+            }
+        }
+    };
+    if (!record(slot_image_views[color_view], slot_image_views[depth_view],
+                slot_image_views[target_view]))
+        return false;
     return true;
 }
 
@@ -2822,7 +2890,7 @@ void TextureCache<P>::InvalidateScale(Image& image) {
     RemoveImageViewReferences(image_view_ids);
     RemoveFramebuffers(image_view_ids);
     for (const ImageViewId image_view_id : image_view_ids) {
-        sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
+        RetireImageView(slot_image_views[image_view_id]);
         slot_image_views.erase(image_view_id);
     }
     image.image_view_ids.clear();
@@ -4166,8 +4234,24 @@ void TextureCache<P>::UntrackImage(ImageBase& image, ImageId image_id) {
 }
 
 template <class P>
+void TextureCache<P>::RetireImageView(ImageView& view) {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        if (view.oot_temporal_tick) {
+            // The view may also have been used by guest draws since SGSR2 last sampled it.
+            oot_temporal_views.Retire(runtime.CurrentTick(), std::move(view));
+            return;
+        }
+    }
+    sentenced_image_view.Push(std::move(view));
+}
+
+template <class P>
 void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     ImageBase& image = slot_images[image_id];
+    if constexpr (requires { runtime.IsFree(u64{}); }) {
+        // Even the collector's immediate-delete path must respect SGSR2's recorded use.
+        immediate_delete &= runtime.IsFree(image.oot_temporal_tick);
+    }
     ++images_deleted;
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
     // Drop every decode still queued for it, whatever IsDecoding says: an image re-decoded while
@@ -4241,7 +4325,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     }
     for (const ImageViewId image_view_id : image_view_ids) {
         if (!immediate_delete) {
-            sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
+            RetireImageView(slot_image_views[image_view_id]);
         }
         slot_image_views.erase(image_view_id);
     }

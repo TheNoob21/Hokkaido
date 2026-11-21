@@ -20,6 +20,7 @@
 #include <span>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <string_view>
 #include <vector>
 
@@ -45,12 +46,14 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/oot_temporal.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/mesh_buffer_lifetime.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
+#include "video_core/renderer_vulkan/vk_oot_sgsr2.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #include "video_core/vulkan_common/streamline.h"
@@ -1680,6 +1683,170 @@ VideoCommon::OotNetwork::BypassState* RasterizerVulkan::OotNetworkBypass() {
     return &oot_network_bypass;
 }
 
+void RasterizerVulkan::OotSgsr2Fallback(const char* reason) {
+    oot_sgsr_host_extent = {};
+    oot_sgsr_reset = VideoCommon::OotTemporal::ResetReason::Fallback;
+    if (oot_sgsr2)
+        oot_sgsr2->Reset(oot_sgsr_reset);
+    LogOotSgsr2Association(reason);
+}
+
+void RasterizerVulkan::LogOotSgsr2Association(const char* reason) {
+    // Each outcome is logged once per session: the first frame SGSR2 records, and the first frame
+    // each reason sends to the No sharpening copy. Nothing more once the failure latch is set.
+    if (oot_sgsr_failures.latched ||
+        std::ranges::find(oot_sgsr_logged_reasons, std::string_view{reason}) !=
+            oot_sgsr_logged_reasons.end()) {
+        return;
+    }
+    oot_sgsr_logged_reasons.emplace_back(reason);
+    if (std::string_view{reason} == "none") {
+        LOG_INFO(Render_Vulkan, "Ocarina SGSR2 active at {}x{}", oot_sgsr_host_extent[0],
+                 oot_sgsr_host_extent[1]);
+    } else {
+        LOG_INFO(Render_Vulkan, "Ocarina SGSR2 not used for a frame, No sharpening instead: {}",
+                 reason);
+    }
+}
+
+bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface& src,
+                                          const Tegra::Engines::Fermi2D::Surface& dst,
+                                          const Tegra::Engines::Fermi2D::Config& config) {
+    using namespace VideoCommon::OotTemporal;
+    const auto fail = [this](const char* reason, ResetReason reset = ResetReason::Fallback) {
+        oot_sgsr_reset = reset;
+        if (oot_sgsr2)
+            oot_sgsr2->Reset(oot_sgsr_reset);
+        LogOotSgsr2Association(reason);
+        return false;
+    };
+    oot_sgsr_host_extent = {};
+    if (oot_sgsr_failures.latched)
+        return fail("Vulkan failure latch", ResetReason::VulkanFailure);
+    const Stamp output{render_trace_frame, gpu_memory, {dst.width, dst.height}, true};
+    const Stamp color{
+        oot_tonemap_frame, oot_tonemap_channel, {src.width, src.height}, src.Address() != 0};
+    const Stamp camera{oot_camera_sample_frame.value_or(~u64{0}),
+                       oot_motion.camera_channel,
+                       {oot_motion.extent.width, oot_motion.extent.height},
+                       oot_camera_sample_frame.has_value()};
+    const Stamp depth_stamp{oot_sgsr_depth_frame,
+                            oot_sgsr_depth_channel,
+                            {oot_sgsr_depth ? oot_sgsr_depth->Width() : 0,
+                             oot_sgsr_depth ? oot_sgsr_depth->Height() : 0},
+                            oot_sgsr_depth.has_value()};
+    if (const char* reason = Association(output, color, camera, depth_stamp))
+        return fail(reason);
+    Tegra::Texture::TICEntry descriptor{};
+    if (!gpu_memory->IsFullyMappedRange(oot_sgsr_depth_descriptor, sizeof(descriptor)))
+        return fail("unmapped depth descriptor");
+    gpu_memory->ReadBlockUnsafe(oot_sgsr_depth_descriptor, &descriptor, sizeof(descriptor));
+    if (std::memcmp(&descriptor, &*oot_sgsr_depth, sizeof(descriptor)))
+        return fail("scene depth descriptor changed");
+    if (VideoCommon::ImageInfo(descriptor).format != VideoCore::Surface::PixelFormat::D32_FLOAT)
+        return fail("unsupported scene depth format");
+    if (!std::isfinite(oot_horizontal_fov) || oot_horizontal_fov <= 0 ||
+        oot_horizontal_fov >= 3.14f)
+        return fail("invalid camera projection");
+    constexpr auto FEATURES =
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (!device.IsStorageImageExtendedFormatsSupported() ||
+        !device.IsFormatSupported(VK_FORMAT_B10G11R11_UFLOAT_PACK32, FEATURES,
+                                  FormatType::Optimal) ||
+        !device.IsFormatSupported(VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  FEATURES | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+                                  FormatType::Optimal) ||
+        !device.IsFormatSupported(VK_FORMAT_R32_UINT, FEATURES, FormatType::Optimal) ||
+        !device.IsFormatSupported(VK_FORMAT_R16G16_SFLOAT,
+                                  FEATURES | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
+                                  FormatType::Optimal))
+        return fail("unsupported SGSR2 image formats");
+    const char* failure = "unavailable or differently scaled temporal images";
+    try {
+        OcarinaActorMesh mesh{};
+        {
+            std::scoped_lock lock{buffer_cache.mutex};
+            ReadOcarinaActor(mesh);
+        }
+        std::scoped_lock lock{texture_cache.mutex};
+        const bool recorded = texture_cache.OotTemporalImages(
+            dst, src, config, descriptor,
+            [&](ImageView& color_view, ImageView& depth_view, ImageView& target) {
+                using VideoCore::Surface::PixelFormat;
+                if (color_view.format != PixelFormat::B10G11R11_FLOAT ||
+                    target.format != PixelFormat::B10G11R11_FLOAT ||
+                    depth_view.format != PixelFormat::D32_FLOAT || !color_view.BackingImage() ||
+                    !target.BackingImage() || !depth_view.BackingImage() ||
+                    color_view.range != VideoCommon::SubresourceRange{} ||
+                    target.range != VideoCommon::SubresourceRange{} ||
+                    depth_view.range != VideoCommon::SubresourceRange{} ||
+                    color_view.ImageHandle() == target.ImageHandle() ||
+                    depth_view.ImageHandle() == target.ImageHandle() ||
+                    (target.BackingImage()->UsageFlags() & VK_IMAGE_USAGE_STORAGE_BIT) == 0 ||
+                    MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, target.format)
+                            .format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+                    failure = "unsupported temporal image views";
+                    return false;
+                }
+                for (const auto* view : {&color_view, &depth_view, &target}) {
+                    if (!view->ImageHandle() ||
+                        view->ImageHandle() != view->BackingImage()->Handle() ||
+                        view->BackingImage()->IsCurrentImageUnbacked() ||
+                        True(view->BackingImage()->flags &
+                             (VideoCommon::ImageFlagBits::Unbacked |
+                              VideoCommon::ImageFlagBits::SparseLayers |
+                              VideoCommon::ImageFlagBits::SparseTiles))) {
+                        failure = "unbacked temporal image";
+                        return false;
+                    }
+                }
+                const auto& resolution = Settings::values.resolution_info;
+                const VkExtent2D extent{
+                    color_view.IsRescaled() ? resolution.ScaleUp(src.width) : src.width,
+                    color_view.IsRescaled() ? resolution.ScaleUp(src.height) : src.height};
+                oot_sgsr_host_extent = {extent.width, extent.height};
+                const auto color_handle = color_view.Handle(Shader::TextureType::Color2D);
+                const auto target_handle = target.StorageView(Shader::TextureType::Color2D,
+                                                              Shader::ImageFormat::Typeless, false);
+                if (!color_handle || !target_handle || !depth_view.DepthView()) {
+                    failure = "missing temporal image handles";
+                    return false;
+                }
+                if (!oot_sgsr2)
+                    oot_sgsr2 =
+                        std::make_unique<OotSgsr2>(device, scheduler, descriptor_pool,
+                                                   compute_pass_descriptor_queue, memory_allocator);
+                failure = "motion transform or scheduler slot unavailable";
+                const bool ok = oot_sgsr2->Record(
+                    color_handle, depth_view.DepthView(), target_handle, extent, oot_motion.current,
+                    oot_motion.previous, mesh, render_trace_frame, gpu_memory,
+                    (resolution.up_scale << 16) | resolution.down_shift, oot_horizontal_fov);
+                if (!ok)
+                    failure = oot_sgsr2->FailureReason();
+                return ok;
+            });
+        if (!recorded)
+            return fail(failure);
+        oot_sgsr_failures.OnSuccess();
+        oot_sgsr_reset = oot_sgsr2->LastResetReason();
+        LogOotSgsr2Association("none");
+        return true;
+    } catch (const vk::Exception& error) {
+        LOG_WARNING(Render_Vulkan, "Ocarina SGSR2 unavailable: {}", error.what());
+        if (oot_sgsr_failures.OnVulkanFailure()) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Ocarina SGSR2 disabled for session after {} Vulkan failures; using NoSharpening",
+                FailureLatch::Limit);
+        }
+        return fail("Vulkan resource or pipeline creation failed", ResetReason::VulkanFailure);
+    } catch (const std::bad_alloc&) {
+        return fail("SGSR2 host allocation failed", ResetReason::VulkanFailure);
+    } catch (const std::length_error&) {
+        return fail("SGSR2 descriptor capacity exceeded", ResetReason::VulkanFailure);
+    }
+}
+
 void RasterizerVulkan::TrackOotTonemappedImage(const GraphicsPipeline& pipeline) {
     const auto& hashes = pipeline.ShaderHashes();
     if (std::none_of(hashes.begin(), hashes.end(), VideoCommon::OotNetwork::IsTonemapShader)) {
@@ -1695,6 +1862,8 @@ void RasterizerVulkan::TrackOotTonemappedImage(const GraphicsPipeline& pipeline)
                  target.width, target.height);
     }
     oot_network_bypass.tonemapped = target;
+    oot_tonemap_frame = render_trace_frame;
+    oot_tonemap_channel = gpu_memory;
 }
 
 void RasterizerVulkan::TraceDrawFailure(std::string_view reason) {
@@ -3016,6 +3185,8 @@ void RasterizerVulkan::TrackOcarinaCamera() {
         oot_camera_sample_frame = render_trace_frame;
         oot_motion.camera_channel = gpu_memory;
         oot_motion.extent = {color.size.width, color.size.height};
+        const float projection_x = camera[0x70 / sizeof(f32)];
+        oot_horizontal_fov = 2.0f * std::atan(std::abs(1.0f / projection_x));
         std::copy_n(values.begin() + 0x30 / sizeof(f32), 16, oot_motion.current.begin());
         std::copy_n(values.begin() + 0x180 / sizeof(f32), 16, oot_motion.previous.begin());
     });
@@ -3143,6 +3314,13 @@ void RasterizerVulkan::TrackOcarinaDepth(const ComputePipeline& pipeline) {
     }
     const u32 index = gpu_memory->Read<u32>(cbuf.Address() + depth_handle_offset) & 0xfffff;
     const auto tic = read_tic(index);
+    if (tic && tic->Address()) {
+        oot_sgsr_depth = *tic;
+        oot_sgsr_depth_descriptor =
+            kepler_compute->regs.tic.Address() + u64{index} * sizeof(Tegra::Texture::TICEntry);
+        oot_sgsr_depth_frame = render_trace_frame;
+        oot_sgsr_depth_channel = gpu_memory;
+    }
     const bool scene_size = oot_camera_sample_frame != render_trace_frame ||
                             (tic && tic->Width() == oot_motion.extent.width &&
                              tic->Height() == oot_motion.extent.height);
@@ -3333,6 +3511,15 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 }
 
 void RasterizerVulkan::TickFrame() {
+    const auto aa = Settings::values.oot_anti_aliasing.GetValue();
+    if (aa != oot_last_aa) {
+        oot_sgsr_reset = VideoCommon::OotTemporal::ResetReason::SettingChange;
+        if (oot_sgsr2)
+            oot_sgsr2->Reset(oot_sgsr_reset);
+        oot_last_aa = aa;
+        oot_camera_sample_frame.reset();
+        oot_sgsr_depth.reset();
+    }
     if (VideoCore::Nx2Debug::HasRequests()) {
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
             frame_dump.Arm(std::move(capture->directory), capture->sampled, capture->buffers,

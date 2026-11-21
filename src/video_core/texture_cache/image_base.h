@@ -131,6 +131,7 @@ struct ImageBase {
 
     /// Set through SetModificationTick.
     u64 modification_tick = 0;
+    u64 oot_temporal_tick = 0; ///< Last SGSR2 submission using this object.
     /// At least the newest modification_tick among aliased_images (raised when an alias's tick is
     /// set or an alias is added): SynchronizeAliases has nothing to do while it is not newer.
     u64 newest_alias_tick = 0;

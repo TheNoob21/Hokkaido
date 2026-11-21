@@ -549,6 +549,10 @@ public:
         return (this->*current_image).UsageFlags();
     }
 
+    [[nodiscard]] bool IsCurrentImageUnbacked() const noexcept {
+        return (this->*current_image).IsUnbacked();
+    }
+
     /// Where the image's memory lies, for the collector (TextureCache::RunGarbageCollector).
     [[nodiscard]] vk::Image::MemoryBlock MemoryBlock() const noexcept {
         return original_image.GetMemoryBlock();

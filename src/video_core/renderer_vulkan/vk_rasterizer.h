@@ -11,6 +11,7 @@
 #include <chrono>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include <boost/container/static_vector.hpp>
 
@@ -21,6 +22,7 @@
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/oot_network.h"
+#include "video_core/oot_temporal.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -166,6 +168,10 @@ public:
                                    std::array<f32, 2> jitter,
                                    std::array<f32, 2> motion_scale, bool use_history = true) override;
     VideoCommon::OotNetwork::BypassState* OotNetworkBypass() override;
+    bool AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface& src,
+                            const Tegra::Engines::Fermi2D::Surface& dst,
+                            const Tegra::Engines::Fermi2D::Config& config) override;
+    void OotSgsr2Fallback(const char* reason) override;
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                   std::span<const u8> memory) override;
@@ -255,6 +261,7 @@ private:
     void FrameDumpPass(const Framebuffer* framebuffer);
     /// EDEN_NX2_PENDING_WRITE_TRACE: logs bound buffer ranges with collected, unapplied CPU writes.
     void TracePendingCpuWrites(bool compute, std::span<const u64> shader_hashes);
+    void LogOotSgsr2Association(const char* reason);
     bool OcarinaTemporalEnabled() const;
     void TrackOcarinaDepth(const ComputePipeline& pipeline);
     void TrackOcarinaCamera();
@@ -299,6 +306,20 @@ private:
     boost::container::static_vector<VkSampler, MAX_TEXTURES> sampler_handles;
 
     u32 draw_counter = 0;
+    std::unique_ptr<class OotSgsr2> oot_sgsr2;
+    u64 oot_tonemap_frame{};
+    const Tegra::MemoryManager* oot_tonemap_channel{};
+    std::optional<Tegra::Texture::TICEntry> oot_sgsr_depth;
+    GPUVAddr oot_sgsr_depth_descriptor{};
+    u64 oot_sgsr_depth_frame{};
+    const Tegra::MemoryManager* oot_sgsr_depth_channel{};
+    float oot_horizontal_fov{};
+    std::array<u32, 2> oot_sgsr_host_extent{};
+    std::vector<std::string_view> oot_sgsr_logged_reasons; ///< outcomes already logged
+    VideoCommon::OotTemporal::FailureLatch oot_sgsr_failures;
+    VideoCommon::OotTemporal::ResetReason oot_sgsr_reset{
+        VideoCommon::OotTemporal::ResetReason::FirstUse};
+    Settings::OotAntiAliasing oot_last_aa{Settings::OotAntiAliasing::Game};
     std::optional<u64> oot_camera_sample_frame;
     struct OcarinaMotionTrace {
         const Tegra::MemoryManager* camera_channel{};

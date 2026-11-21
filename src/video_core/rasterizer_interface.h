@@ -286,6 +286,13 @@ public:
         return nullptr;
     }
 
+    virtual bool AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface&,
+                                    const Tegra::Engines::Fermi2D::Surface&,
+                                    const Tegra::Engines::Fermi2D::Config&) {
+        return false;
+    }
+    virtual void OotSgsr2Fallback(const char*) {}
+
     [[nodiscard]] virtual Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() = 0;
 
     virtual void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,

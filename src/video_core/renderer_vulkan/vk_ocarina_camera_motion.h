@@ -27,6 +27,19 @@ struct OcarinaActorMesh {
     std::array<f32, 280 * 12> previous_bones;
 };
 
+class OcarinaMotion {
+public:
+    OcarinaMotion(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
+                  ComputePassDescriptorQueue& queue, MemoryAllocator& allocator);
+    ~OcarinaMotion();
+    VkImageView Record(VkImageView depth, VkExtent2D extent, const std::array<f32, 16>& current,
+                       const std::array<f32, 16>& previous, const OcarinaActorMesh& mesh);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
 #ifdef EGLANTINE_STREAMLINE
 class OcarinaLiveDlss {
 public:

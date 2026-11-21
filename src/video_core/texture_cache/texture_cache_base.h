@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/game_dlss_status.h"
+#include "video_core/gpu_tick_retirement.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/descriptor_table.h"
 #include "video_core/texture_cache/image_base.h"
@@ -364,6 +366,12 @@ public:
                    const Tegra::Engines::Fermi2D::Surface& src,
                    const Tegra::Engines::Fermi2D::Config& copy);
 
+    bool OotTemporalImages(const Tegra::Engines::Fermi2D::Surface& dst,
+                           const Tegra::Engines::Fermi2D::Surface& src,
+                           const Tegra::Engines::Fermi2D::Config& copy,
+                           const Tegra::Texture::TICEntry& depth,
+                           const std::function<bool(ImageView&, ImageView&, ImageView&)>& record);
+
     /// Stand-in for a DLSS evaluation: temporal upscale of src into dst (see the runtime's
     /// TemporalUpscale). False when unsupported; the caller retains its native dispatch.
     bool TemporalUpscale(const Tegra::Engines::Fermi2D::Surface& dst,
@@ -545,6 +553,7 @@ private:
 
     /// Delete image from the cache
     void DeleteImage(ImageId image, bool immediate_delete = false);
+    void RetireImageView(ImageView& view);
 
     /// Remove image views references from the cache
     void RemoveImageViewReferences(std::span<const ImageViewId> removed_views);
@@ -717,6 +726,7 @@ private:
     std::unordered_map<u64, u64> block_image_bytes;
     u64 block_image_bytes_frame{~0ULL};
     DelayedDestructionRing<ImageView, TICKS_TO_DESTROY> sentenced_image_view;
+    GpuTickRetirement<ImageView> oot_temporal_views;
     DelayedDestructionRing<Framebuffer, TICKS_TO_DESTROY> sentenced_framebuffers;
 
     ::Common::unordered_map<GPUVAddr, ImageAllocId> image_allocs_table;

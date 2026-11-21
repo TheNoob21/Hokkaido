@@ -45,6 +45,7 @@ struct ImageViewBase {
 
     u64 invalidation_tick = 0;
     u64 modification_tick = 0;
+    u64 oot_temporal_tick = 0; ///< Last SGSR2 submission using this object.
 };
 
 } // namespace VideoCommon

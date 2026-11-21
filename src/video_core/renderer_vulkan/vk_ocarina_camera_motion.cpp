@@ -5,19 +5,21 @@
 #include <cmath>
 #include <cstring>
 
-#ifdef EGLANTINE_STREAMLINE
 #include "common/logging.h"
+#ifdef EGLANTINE_STREAMLINE
 #include "video_core/host_shaders/ocarina_dlss_color_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_output_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_composite_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_reference_comp_spv.h"
-#include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
+#endif
 
 #include "video_core/host_shaders/ocarina_camera_motion_comp_spv.h"
 #include "video_core/host_shaders/ocarina_actor_motion_frag_spv.h"
 #include "video_core/host_shaders/ocarina_actor_motion_vert_spv.h"
+#include "video_core/oot_temporal.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
@@ -27,51 +29,8 @@
 namespace Vulkan {
 namespace {
 
-using Matrix = std::array<f32, 16>;
-
-/// Reproject depth from the current clip space directly into the previous camera's clip space.
-std::optional<Matrix> ClipToPreviousClip(const Matrix& current, const Matrix& previous) {
-    std::array<std::array<f64, 8>, 4> rows{};
-    for (size_t i = 0; i < 4; ++i) {
-        std::copy_n(current.begin() + i * 4, 4, rows[i].begin());
-        rows[i][i + 4] = 1.0;
-    }
-    for (size_t col = 0; col < 4; ++col) {
-        const auto pivot = std::max_element(rows.begin() + col, rows.end(),
-            [col](const auto& a, const auto& b) { return std::abs(a[col]) < std::abs(b[col]); });
-        std::swap(rows[col], *pivot);
-        const f64 divisor = rows[col][col];
-        if (!std::isfinite(divisor) || std::abs(divisor) < 1e-10) {
-            return std::nullopt;
-        }
-        for (f64& value : rows[col]) {
-            value /= divisor;
-        }
-        for (size_t row = 0; row < 4; ++row) {
-            if (row == col) {
-                continue;
-            }
-            const f64 scale = rows[row][col];
-            for (size_t i = 0; i < 8; ++i) {
-                rows[row][i] -= scale * rows[col][i];
-            }
-        }
-    }
-    Matrix result{};
-    for (size_t row = 0; row < 4; ++row) {
-        for (size_t col = 0; col < 4; ++col) {
-            f64 value{};
-            for (size_t i = 0; i < 4; ++i) {
-                value += previous[row * 4 + i] * rows[i][col + 4];
-            }
-            result[row * 4 + col] = static_cast<f32>(value);
-        }
-    }
-    if (!std::ranges::all_of(result, [](f32 value) { return std::isfinite(value); })) {
-        return std::nullopt;
-    }
-    return result;
-}
+using VideoCommon::OotTemporal::ClipToPreviousClip;
+using VideoCommon::OotTemporal::Matrix;
 
 constexpr VkFormat MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT;
 constexpr std::array BINDINGS{
@@ -156,6 +115,8 @@ public:
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = *descriptor_pool, .descriptorSetCount = 1, .pSetLayouts = &raw_layout,
         });
+        if (sets.IsOutOfPoolMemory())
+            throw vk::Exception(VK_ERROR_OUT_OF_POOL_MEMORY);
         const VkDescriptorSet set = sets[0];
         const std::array buffers{
             VkDescriptorBufferInfo{*current, 0, VK_WHOLE_SIZE},
@@ -230,6 +191,12 @@ public:
         };
         device.GetLogical().UpdateDescriptorSets(write, {});
         return true;
+    }
+
+    bool Ready() const {
+        return vertices && indices && current && previous && uniform && set_layout &&
+               descriptor_pool && !sets.IsOutOfPoolMemory() && sets[0] && layout && render_pass &&
+               framebuffer && pipeline;
     }
 
     void Draw(vk::CommandBuffer cmd) const {
@@ -336,12 +303,21 @@ public:
         : ComputePass(device_, scheduler, pool, BINDINGS, TEMPLATES, BANK, PUSH_CONSTANTS,
                       OCARINA_CAMERA_MOTION_COMP_SPV) {}
 
+    bool Ready() const {
+        return pipeline && layout && descriptor_template && descriptor_set_layout;
+    }
+    VkDescriptorSetLayout SetLayout() const {
+        return *descriptor_set_layout;
+    }
+    void Update(VkDescriptorSet set, const void* descriptors) const {
+        device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
+    }
     /// Fill camera motion from depth, then overwrite visible actor pixels with skinned motion.
     void Record(Scheduler& scheduler, const void* descriptors, const Matrix& transform,
-                VkImage motion, VkExtent2D size,
-                const ActorOverlay* overlay) {
-        scheduler.Record([this, descriptors, transform, motion, size, overlay]
-                         (vk::CommandBuffer cmdbuf) {
+                VkImage motion, VkExtent2D size, const ActorOverlay* overlay,
+                VkDescriptorSet prepared_set = VK_NULL_HANDLE) {
+        scheduler.Record([this, descriptors, transform, motion, size, overlay,
+                          prepared_set](vk::CommandBuffer cmdbuf) {
             const VkMemoryBarrier read_depth{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -361,8 +337,9 @@ public:
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                    0, read_depth, {}, init_motion);
-            const VkDescriptorSet set = descriptor_allocator.Commit();
-            device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
+            const VkDescriptorSet set = prepared_set ? prepared_set : descriptor_allocator.Commit();
+            if (!prepared_set)
+                device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
             cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, transform);
@@ -385,6 +362,7 @@ public:
 constexpr VkImageSubresourceRange COLOR_RANGE{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr VkImageSubresourceRange DEPTH_RANGE{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
 
+#ifdef EGLANTINE_STREAMLINE
 VkImageMemoryBarrier ProbeBarrier(VkImage image, VkAccessFlags src, VkAccessFlags dst,
                                   VkImageLayout before, VkImageLayout after) {
     return {
@@ -528,6 +506,8 @@ private:
     bool logged{};
 };
 
+#endif
+
 constexpr VkFormat LIVE_COLOR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 
 vk::Image CreateOcarinaImage(MemoryAllocator& allocator, VkExtent2D extent, VkFormat format,
@@ -577,6 +557,121 @@ struct OcarinaFrameSlot {
 
 } // namespace
 
+struct OcarinaMotion::Impl {
+    Impl(const Device& device_, Scheduler& scheduler_, DescriptorPool& pool,
+         ComputePassDescriptorQueue& queue_, MemoryAllocator& allocator_)
+        : device{device_}, scheduler{scheduler_}, queue{queue_}, allocator{allocator_},
+          pass{device, scheduler, pool} {
+        sampler = device.GetLogical().CreateSampler(VkSamplerCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_NEAREST,
+            .minFilter = VK_FILTER_NEAREST,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .maxAnisotropy = 1.0f,
+        });
+    }
+    const Device& device;
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& queue;
+    MemoryAllocator& allocator;
+    CameraMotionPass pass;
+    vk::Sampler sampler;
+    struct Slot {
+        VkExtent2D extent;
+        u64 tick{};
+        vk::Image image;
+        vk::ImageView view;
+        std::unique_ptr<ActorOverlay> overlay;
+        vk::DescriptorPool descriptor_pool;
+        vk::DescriptorSets sets;
+    };
+    std::array<std::unique_ptr<Slot>, 4> slots;
+};
+
+OcarinaMotion::OcarinaMotion(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
+                             ComputePassDescriptorQueue& queue, MemoryAllocator& allocator)
+    : impl{std::make_unique<Impl>(device, scheduler, pool, queue, allocator)} {}
+OcarinaMotion::~OcarinaMotion() = default;
+
+VkImageView OcarinaMotion::Record(VkImageView depth, VkExtent2D extent, const Matrix& current,
+                                  const Matrix& previous, const OcarinaActorMesh& mesh) {
+    auto& s = *impl;
+    const auto transform = ClipToPreviousClip(current, previous);
+    if (!transform || !depth || !extent.width || !extent.height || !s.sampler || !s.pass.Ready())
+        return VK_NULL_HANDLE;
+    s.scheduler.GetMasterSemaphore().Refresh();
+    auto it = std::ranges::find_if(
+        s.slots, [&](const auto& slot) { return !slot || s.scheduler.IsFree(slot->tick); });
+    if (it == s.slots.end())
+        return VK_NULL_HANDLE;
+    if (!*it || (*it)->extent.width != extent.width || (*it)->extent.height != extent.height) {
+        auto slot = std::make_unique<Impl::Slot>();
+        slot->extent = extent;
+        slot->image =
+            CreateOcarinaImage(s.allocator, extent, MOTION_FORMAT,
+                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!slot->image || slot->image.IsUnbacked())
+            return VK_NULL_HANDLE;
+        slot->view = CreateOcarinaView(s.device, *slot->image, MOTION_FORMAT);
+        const std::array sizes{
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+        };
+        slot->descriptor_pool = s.device.GetLogical().CreateDescriptorPool({
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1,
+            .poolSizeCount = static_cast<u32>(sizes.size()),
+            .pPoolSizes = sizes.data(),
+        });
+        const VkDescriptorSetLayout layout = s.pass.SetLayout();
+        slot->sets = slot->descriptor_pool.Allocate({
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = *slot->descriptor_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &layout,
+        });
+        if (slot->sets.IsOutOfPoolMemory())
+            throw vk::Exception(VK_ERROR_OUT_OF_POOL_MEMORY);
+        *it = std::move(slot);
+    }
+    auto& slot = **it;
+    if (!slot.image || !slot.view || slot.image.IsUnbacked() || !slot.descriptor_pool ||
+        !slot.sets[0])
+        return VK_NULL_HANDLE;
+    const ActorTransforms transforms{
+        current,
+        previous,
+        mesh.current_origin,
+        mesh.previous_origin,
+        {static_cast<float>(extent.width), static_cast<float>(extent.height), 0, 0}};
+    if (mesh.indices.empty()) {
+        slot.overlay.reset();
+    } else if (!slot.overlay ||
+               !slot.overlay->Update(s.device, mesh, transforms, depth, *s.sampler)) {
+        slot.overlay = std::make_unique<ActorOverlay>(s.device, s.allocator, mesh, transforms,
+                                                      depth, *s.sampler, *slot.view, extent);
+    }
+    if (slot.overlay && !slot.overlay->Ready())
+        return VK_NULL_HANDLE;
+    // Keep resources protected even if queuing a command fails partway through.
+    slot.tick = s.scheduler.CurrentTick();
+    s.scheduler.RequestOutsideRenderPassOperationContext();
+    s.queue.Acquire(s.scheduler, 2);
+    s.queue.AddSampledImage(depth, *s.sampler);
+    s.queue.AddImage(*slot.view);
+    s.pass.Update(slot.sets[0], s.queue.UpdateData());
+    s.pass.Record(s.scheduler, nullptr, *transform, *slot.image, extent, slot.overlay.get(),
+                  slot.sets[0]);
+    slot.tick = s.scheduler.CurrentTick();
+    s.scheduler.InvalidateState();
+    return *slot.view;
+}
+
+#ifdef EGLANTINE_STREAMLINE
 struct OcarinaLiveDlss::Impl {
     Impl(const Device& device_, Scheduler& scheduler_, DescriptorPool& pool,
          ComputePassDescriptorQueue& queue_, MemoryAllocator& allocator_)
@@ -773,5 +868,6 @@ bool OcarinaLiveDlss::Record(VkImageView color, VkImageView depth, VkImageView t
     state.last_view_projection = current;
     return true;
 }
-} // namespace Vulkan
 #endif
+
+} // namespace Vulkan
