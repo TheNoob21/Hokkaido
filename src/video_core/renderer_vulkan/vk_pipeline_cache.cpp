@@ -974,7 +974,15 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     const auto [pair, is_new]{compute_cache.try_emplace(key)};
     auto& entry{pair->second};
     if (is_new) {
-        entry = CreateComputePipeline(key, shader);
+        try {
+            entry = CreateComputePipeline(key, shader);
+        } catch (const Shader::Exception&) {
+            // The environment threw before the build (a trap guard whose constants are not set
+            // yet, a program that changed): an entry left empty would fail every later dispatch
+            // of this key, so the next one tries again.
+            compute_cache.erase(key);
+            throw;
+        }
     } else if (!entry.null_pointer_slots.empty() && entry.rebuilds < MaxComputeRebuilds &&
                StaleNullPointerSlot(entry)) {
         // The translation dropped accesses through a pointer that was null back then. Which slots
@@ -1667,6 +1675,20 @@ void ReportUnsupportedMeshPipeline(const GraphicsPipelineCacheKey& key, const Pr
 } // Anonymous namespace
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+    // Each try of a key whose environments fail reads the programs and throws again. After a few
+    // failures in a row the key is tried at most once per frame, until it builds or a shader is
+    // removed (its programs may have changed). It is not skipped for longer, since a failure can
+    // depend on constants that change without a shader being removed.
+    constexpr u8 MaxEnvironmentFailures = 8;
+    if (const u64 serial{ShaderRemovalSerial()}; serial != graphics_failure_serial) {
+        graphics_environment_failures.clear();
+        graphics_failure_serial = serial;
+    }
+    if (const auto failed = graphics_environment_failures.find(graphics_key);
+        failed != graphics_environment_failures.end() &&
+        failed->second.count >= MaxEnvironmentFailures && failed->second.frame == frame_count) {
+        return nullptr;
+    }
     const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
     auto& pipeline{pair->second};
     if (is_new) {
@@ -1675,9 +1697,22 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
         if (!pipeline) {
             try {
                 pipeline = CreateGraphicsPipeline();
+                graphics_environment_failures.erase(graphics_key);
             } catch (const Shader::Exception& e) {
                 // A native program removed or rewritten since RefreshStages ("Native shader
                 // changed while constructing pipeline") must not end the process from here.
+                auto& failure{graphics_environment_failures[graphics_key]};
+                failure.frame = frame_count;
+                if (failure.count < MaxEnvironmentFailures &&
+                    ++failure.count == MaxEnvironmentFailures) {
+                    static std::atomic<u64> slowed_count{0};
+                    if (slowed_count.fetch_add(1, std::memory_order_relaxed) < 20) {
+                        LOG_WARNING(Render_Vulkan,
+                                    "Pipeline {:016x} failed {} times in a row: tried once per "
+                                    "frame until it builds or a shader is removed",
+                                    graphics_key.Hash(), MaxEnvironmentFailures);
+                    }
+                }
                 static std::atomic<u64> rejected_count{0};
                 const u64 count{rejected_count.fetch_add(1, std::memory_order_relaxed) + 1};
                 if (count <= 20 || count % 1000 == 0) {

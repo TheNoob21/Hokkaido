@@ -111,6 +111,11 @@ protected:
     void GetGraphicsEnvironments(GraphicsEnvironments& result,
                                  const std::array<u64, NUM_PROGRAMS>& unique_hashes);
 
+    /// Changes whenever RemovePendingShaders frees programs.
+    [[nodiscard]] u64 ShaderRemovalSerial() const noexcept {
+        return removal_serial.load(std::memory_order_acquire);
+    }
+
     std::array<const ShaderInfo*, NUM_PROGRAMS> shader_infos{};
     bool last_shaders_valid = false;
 

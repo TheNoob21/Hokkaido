@@ -231,6 +231,15 @@ private:
     /// them (tick, pipeline)
     std::deque<std::pair<u64, std::unique_ptr<ComputePipeline>>> retired_compute_pipelines;
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
+    /// Graphics pipelines whose environments failed to build since the last shader removal
+    /// (CurrentGraphicsPipelineSlowPath): failures in a row and the frame of the last try.
+    struct EnvironmentFailures {
+        u8 count{};
+        u64 frame{};
+    };
+    ::Common::unordered_map<GraphicsPipelineCacheKey, EnvironmentFailures>
+        graphics_environment_failures;
+    u64 graphics_failure_serial{};
 
     ShaderPools main_pools;
     std::mutex spare_pools_mutex;

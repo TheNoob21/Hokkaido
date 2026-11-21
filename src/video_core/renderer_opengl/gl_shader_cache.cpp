@@ -449,7 +449,13 @@ ComputePipeline* ShaderCache::CurrentComputePipeline() {
     if (!is_new) {
         return pipeline.get();
     }
-    pipeline = CreateComputePipeline(key, shader);
+    try {
+        pipeline = CreateComputePipeline(key, shader);
+    } catch (const Shader::Exception&) {
+        // An entry left empty would fail every later dispatch of this key.
+        compute_cache.erase(key);
+        throw;
+    }
     return pipeline.get();
 }
 
