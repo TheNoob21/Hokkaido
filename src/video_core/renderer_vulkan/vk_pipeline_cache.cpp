@@ -35,6 +35,7 @@
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/program_header.h"
+#include "video_core/dirty_flags.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/memory_manager.h"
@@ -1695,7 +1696,22 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
         ReportNewPipelineKey(graphics_key);
         pipeline = background_pipelines.Take(graphics_key);
         if (!pipeline) {
-            pipeline = CreateGraphicsPipeline();
+            try {
+                pipeline = CreateGraphicsPipeline();
+            } catch (const Shader::Exception& e) {
+                // A native program removed or rewritten since RefreshStages ("Native shader
+                // changed while constructing pipeline") must not end the process from here.
+                static std::atomic<u64> rejected_count{0};
+                const u64 count{rejected_count.fetch_add(1, std::memory_order_relaxed) + 1};
+                if (count <= 20 || count % 1000 == 0) {
+                    LOG_ERROR(Render_Vulkan, "Pipeline environments rejected ({} so far): {}",
+                              count, e.what());
+                }
+                // pipeline is a reference into the map: nothing touches it after the erase.
+                graphics_cache.erase(graphics_key);
+                maxwell3d->dirty.flags[VideoCommon::Dirty::Shaders] = true;
+                return nullptr;
+            }
         }
     }
     if (!pipeline) {
