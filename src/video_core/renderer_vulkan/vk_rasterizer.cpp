@@ -1133,10 +1133,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     }
 
     keep_emulation_buffers();
-#ifdef EGLANTINE_STREAMLINE
     TrackOcarinaCamera();
     TrackOcarinaActor(pipeline->ShaderHashes()[1], is_indexed, is_indirect);
-#endif
     TracePendingCpuWrites(false, pipeline->ShaderHashes());
     TraceRenderState(is_indexed, "configured", texture_cache.GetFramebuffer());
     if (frame_dump.Capturing()) {
@@ -2389,8 +2387,10 @@ void RasterizerVulkan::DispatchCompute() {
 
 #ifdef EGLANTINE_STREAMLINE
     if (!can_replace) {
-        TryOcarinaDlss(*pipeline, false);
+        TrackOcarinaDepth(*pipeline);
     }
+#else
+    TrackOcarinaDepth(*pipeline);
 #endif
 
     // Log compute dispatch
@@ -2960,11 +2960,23 @@ bool RasterizerVulkan::OcarinaDlssEnabled() const {
            Settings::values.nvidia_dlss.GetValue() && Streamline::IsDlssAvailable();
 }
 
+#endif
+
+bool RasterizerVulkan::OcarinaTemporalEnabled() const {
+#ifdef EGLANTINE_STREAMLINE
+    if (OcarinaDlssEnabled()) {
+        return true;
+    }
+#endif
+    return program_id == VideoCommon::OotNetwork::ProgramId &&
+           Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::Sgsr2;
+}
+
 /// Capture the two camera matrices from a draw targeting the scene color and depth. Terrain and
 /// materials draw with several vertex shaders, so any draw into a scene-sized target qualifies;
 /// the camera buffer's contents are checked below.
 void RasterizerVulkan::TrackOcarinaCamera() {
-    if (!OcarinaDlssEnabled()) {
+    if (!OcarinaTemporalEnabled()) {
         return;
     }
 
@@ -3012,7 +3024,7 @@ void RasterizerVulkan::TrackOcarinaCamera() {
 /// Capture the skinning pose of the recognized Link draw for frame-to-frame motion.
 void RasterizerVulkan::TrackOcarinaActor(u64 shader_hash, bool is_indexed, bool is_indirect) {
     if (shader_hash != 0x28c6e527634f814aULL || !is_indexed || is_indirect ||
-        !OcarinaDlssEnabled() || oot_actor.frame == render_trace_frame) {
+        !OcarinaTemporalEnabled() || oot_actor.frame == render_trace_frame) {
         return;
     }
     const auto& draw = maxwell3d->draw_manager.draw_state;
@@ -3107,6 +3119,42 @@ void RasterizerVulkan::ReadOcarinaActor(OcarinaActorMesh& mesh) {
     mesh = {std::move(vertices), std::move(indices), now.origin, before.origin, now.bones, before.bones};
 }
 
+void RasterizerVulkan::TrackOcarinaDepth(const ComputePipeline& pipeline) {
+    if (pipeline.ShaderHash() != 0x1fc7a0423116281fULL || !OcarinaTemporalEnabled()) {
+        return;
+    }
+    const auto read_tic = [this](u32 index) -> std::optional<Tegra::Texture::TICEntry> {
+        const auto& table = kepler_compute->regs.tic;
+        using Entry = Tegra::Texture::TICEntry;
+        const GPUVAddr address = table.Address() + u64{index} * sizeof(Entry);
+        if (index > table.limit || !gpu_memory->IsFullyMappedRange(address, sizeof(Entry))) {
+            return std::nullopt;
+        }
+        Entry entry{};
+        gpu_memory->ReadBlockUnsafe(address, &entry, sizeof(entry));
+        return entry;
+    };
+    constexpr u32 depth_handle_offset = 0x128;
+    const auto& qmd = kepler_compute->launch_description;
+    const auto& cbuf = qmd.const_buffer_config[0];
+    if (!(qmd.const_buffer_enable_mask & 1) || cbuf.size < depth_handle_offset + sizeof(u32) ||
+        !gpu_memory->IsFullyMappedRange(cbuf.Address(), depth_handle_offset + sizeof(u32))) {
+        return;
+    }
+    const u32 index = gpu_memory->Read<u32>(cbuf.Address() + depth_handle_offset) & 0xfffff;
+    const auto tic = read_tic(index);
+    const bool scene_size = oot_camera_sample_frame != render_trace_frame ||
+                            (tic && tic->Width() == oot_motion.extent.width &&
+                             tic->Height() == oot_motion.extent.height);
+    if (tic && tic->Address() && scene_size) {
+        oot_motion.depth_channel = gpu_memory;
+        oot_motion.depth_frame = render_trace_frame;
+        oot_motion.depth_tic = index;
+        oot_motion.depth_address = tic->Address();
+    }
+}
+
+#ifdef EGLANTINE_STREAMLINE
 /// Track the scene depth on its reader dispatch, or try to replace a recognized upscale dispatch.
 bool RasterizerVulkan::TryOcarinaDlss(const ComputePipeline& pipeline, bool replace) {
     constexpr u64 depth_reader = 0x1fc7a0423116281fULL;
@@ -3126,24 +3174,7 @@ bool RasterizerVulkan::TryOcarinaDlss(const ComputePipeline& pipeline, bool repl
         return entry;
     };
     if (!replace) {
-        constexpr u32 depth_handle_offset = 0x128;
-        const auto& qmd = kepler_compute->launch_description;
-        const auto& cbuf = qmd.const_buffer_config[0];
-        if (!(qmd.const_buffer_enable_mask & 1) || cbuf.size < depth_handle_offset + sizeof(u32) ||
-            !gpu_memory->IsFullyMappedRange(cbuf.Address(), depth_handle_offset + sizeof(u32))) {
-            return false;
-        }
-        const u32 index = gpu_memory->Read<u32>(cbuf.Address() + depth_handle_offset) & 0xfffff;
-        const auto tic = read_tic(index);
-        const bool scene_size = oot_camera_sample_frame != render_trace_frame ||
-                                (tic && tic->Width() == oot_motion.extent.width &&
-                                 tic->Height() == oot_motion.extent.height);
-        if (tic && tic->Address() && scene_size) {
-            oot_motion.depth_channel = gpu_memory;
-            oot_motion.depth_frame = render_trace_frame;
-            oot_motion.depth_tic = index;
-            oot_motion.depth_address = tic->Address();
-        }
+        TrackOcarinaDepth(pipeline);
         return false;
     }
     // Logs why the game's own upscale draws, when the reason changes and every 120th repeat.

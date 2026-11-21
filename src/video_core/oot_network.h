@@ -63,7 +63,9 @@ struct BypassState {
 
 inline bool BypassEnabled(u64 program_id) {
     return program_id == ProgramId &&
-           Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::NoSharpening;
+           (Settings::values.oot_anti_aliasing.GetValue() ==
+                Settings::OotAntiAliasing::NoSharpening ||
+            Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::Sgsr2);
 }
 
 } // namespace VideoCommon::OotNetwork
