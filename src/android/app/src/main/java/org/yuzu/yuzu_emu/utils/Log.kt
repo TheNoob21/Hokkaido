@@ -34,7 +34,7 @@ object Log {
             }
         }
         NativeLibrary.getVulkanDriverVersion().split('\n').forEach {
-            info("Vulkan Driver: - $it")
+            info("System Vulkan driver (not necessarily the one in use) - $it")
         }
         NativeLibrary.getVulkanApiVersion().split('\n').forEach {
             info("Vulkan API Version: - $it")
