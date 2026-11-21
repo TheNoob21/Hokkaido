@@ -86,6 +86,9 @@ private:
     void SetImageCount();
 
 private:
+    void DiscardFrameNoThrow(Frame* frame);
+    void OnSurfaceUnavailable(Frame* frame, const char* reason);
+
     const vk::Instance& instance;
     Core::Frontend::EmuWindow& render_window;
     const Device& device;
@@ -109,6 +112,13 @@ private:
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};
     std::atomic<VkFormat> swapchain_image_format{};
+
+    /// Frames dropped between surface recreation retries while the window is lost.
+    static constexpr u32 SURFACE_RETRY_FRAMES = 120;
+    bool surface_lost{};               ///< present thread only
+    const void* lost_surface_handle{}; ///< window that failed; present thread only
+    u32 lost_frames{};                 ///< present thread only
+    bool recreate_next_frame{};        ///< a submitted frame failed to present; present thread only
 };
 
 } // namespace Vulkan

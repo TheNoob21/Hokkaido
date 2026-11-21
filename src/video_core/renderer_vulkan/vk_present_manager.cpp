@@ -396,33 +396,99 @@ void PresentManager::DiscardFrame(Frame* frame) {
     void(device.GetGraphicsQueue().Submit(submit_info, *frame->present_done));
 }
 
+void PresentManager::DiscardFrameNoThrow(Frame* frame) {
+    try {
+        DiscardFrame(frame);
+    } catch (const vk::Exception& except) {
+        LOG_ERROR(Render_Vulkan, "Failed to discard a frame: {}", except.what());
+    }
+}
+
+void PresentManager::OnSurfaceUnavailable(Frame* frame, const char* reason) {
+    if (!surface_lost) {
+        surface_lost = true;
+        LOG_WARNING(Render_Vulkan,
+                    "Present surface unavailable ({}); dropping frames until a new surface",
+                    reason);
+    } else {
+#ifdef __ANDROID__
+        // Retries are SURFACE_RETRY_FRAMES apart here; elsewhere they run every frame.
+        LOG_INFO(Render_Vulkan, "Present surface retry failed ({})", reason);
+#endif
+    }
+    lost_surface_handle = render_window.GetWindowInfo().render_surface;
+    lost_frames = 0;
+    DiscardFrameNoThrow(frame);
+}
+
 void PresentManager::CopyToSwapchain(Frame* frame) {
-    bool requires_recreation = false;
+    bool requires_recreation = std::exchange(recreate_next_frame, false);
+    if (surface_lost) {
+#ifdef __ANDROID__
+        // The window went away (Android pause or exit). Retry when a different window arrives, or
+        // every SURFACE_RETRY_FRAMES frames in case the new window reuses the old address.
+        const void* const current = render_window.GetWindowInfo().render_surface;
+        ++lost_frames;
+        if (!current || (current == lost_surface_handle && lost_frames < SURFACE_RETRY_FRAMES)) {
+            DiscardFrameNoThrow(frame);
+            return;
+        }
+        lost_frames = 0;
+#endif
+        // Elsewhere the window stays the same (a minimised or resized desktop window): retry on
+        // every frame, so the picture comes back as soon as the swapchain can be made again.
+        requires_recreation = true;
+    }
 
     for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
         try {
             // Recreate surface and swapchain if needed.
             if (requires_recreation) {
 #ifdef __ANDROID__
-                surface = CreateSurface(instance, render_window.GetWindowInfo());
+                // Read the window once: the UI thread clears it when Android destroys the surface.
+                const auto window_info = render_window.GetWindowInfo();
+                if (!window_info.render_surface) {
+                    return OnSurfaceUnavailable(frame, "no window");
+                }
+                // The swapchain must not outlive the surface it was created on.
+                if (swapchain.IsCreated()) {
+                    std::scoped_lock lock{scheduler.submit_mutex};
+                    if (device.GetLogical().WaitIdle() == VK_ERROR_DEVICE_LOST) {
+                        device.ReportLoss();
+                    }
+                    swapchain.Destroy();
+                }
+                surface = CreateSurface(instance, window_info);
 #endif
                 RecreateSwapchain(frame);
+                if (!swapchain.IsCreated()) {
+                    return OnSurfaceUnavailable(frame, "window has no size");
+                }
             }
 
             // Draw to swapchain.
             return CopyToSwapchainImpl(frame);
         } catch (const vk::Exception& except) {
             const VkResult result = except.GetResult();
-            if (result != VK_ERROR_SURFACE_LOST_KHR && result != VK_INCOMPLETE &&
-                result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+            if (result == VK_ERROR_DEVICE_LOST) {
                 throw;
             }
-
+            if (result != VK_ERROR_SURFACE_LOST_KHR && result != VK_INCOMPLETE &&
+                result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+#ifdef __ANDROID__
+                // A failed surface or swapchain creation (for example after Android abandoned the
+                // window) must not escape the present thread, where nothing catches it.
+                return OnSurfaceUnavailable(frame, except.what());
+#else
+                throw;
+#endif
+            }
             requires_recreation = true;
         }
     }
 
-    DiscardFrame(frame);
+    // Every attempt hit a surface error: treat the window as lost instead of retrying every frame.
+    OnSurfaceUnavailable(frame, "present retries exhausted");
 }
 
 void PresentManager::CopyToSwapchainImpl(Frame* frame) {
@@ -440,7 +506,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         return;
     }
 
+    // A window that keeps reporting out of date (for example zero size, where Create keeps the old
+    // swapchain) must not spin here while holding swapchain_mutex.
+    u32 acquire_attempts = 0;
     while (swapchain.AcquireNextImage(!use_present_thread)) {
+        if (++acquire_attempts > MAX_PRESENT_ATTEMPTS) {
+            return OnSurfaceUnavailable(frame, "swapchain stays out of date");
+        }
         RecreateSwapchain(frame);
     }
 
@@ -587,8 +659,23 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         }
     }
 
-    // Present
-    swapchain.Present(render_semaphore);
+    // Present. The frame is submitted and present_done will signal, so a present failure must not
+    // discard or resubmit this frame; recreate on the next one instead.
+    try {
+        swapchain.Present(render_semaphore);
+        // Only a presented frame ends the lost state: a swapchain kept for a zero-size window
+        // still counts as lost.
+        if (surface_lost) {
+            surface_lost = false;
+            LOG_INFO(Render_Vulkan, "Present surface recreated");
+        }
+    } catch (const vk::Exception& except) {
+        if (except.GetResult() == VK_ERROR_DEVICE_LOST) {
+            throw;
+        }
+        LOG_INFO(Render_Vulkan, "Present failed after submit: {}", except.what());
+        recreate_next_frame = true;
+    }
 }
 
 } // namespace Vulkan
