@@ -1551,8 +1551,56 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
         const auto result = engine.native_jit->Execute(
             start, fs.parameters, std::span<u32>{native_data_ram}, read, emit);
 #else
-        const auto result =
-            engine.native_interpreter.Execute(engine.native_code, start, fs.parameters, read, emit);
+        // The front interpreted every call: on arm64 there is no macro JIT, and only the back's
+        // path had the memo (macro_memo.h). EDEN_NX2_MME_MEMO=0: interpret every call, as on the
+        // back.
+        static const bool use_memo = [] {
+            const char* value = std::getenv("EDEN_NX2_MME_MEMO");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (use_memo) {
+            engine.front_memo.Synchronize(engine.native_code_generation);
+            if (decltype(engine.front_memo)::Effects effects;
+                engine.front_memo.Find(start, fs.parameters, native_data_ram, effects)) {
+                for (size_t i = 0; i < effects.data_ram_writes.size(); i += 2) {
+                    native_data_ram[effects.data_ram_writes[i]] = effects.data_ram_writes[i + 1];
+                }
+                for (size_t i = 0; i < effects.writes.size(); i += 2) {
+                    emit(effects.writes[i], effects.writes[i + 1]);
+                }
+                fs.parameters.clear();
+                if (fs.draw_pending) {
+                    fs.draw_pending = false;
+                    split.Defer([this, system_ptr = &system] { FinishFrontMacro(*system_ptr); },
+                                VideoCommon::GpuSplit::FastDrawNeutral);
+                }
+                if (FrontVerifyEnabled() && (++fs.calls & 4095) == 0) [[unlikely]] {
+                    FrontVerify(split, fs);
+                }
+                return;
+            }
+            engine.front_writes.clear();
+        }
+        bool dma_read = false;
+        const u64 code_generation = engine.native_code_generation;
+        const auto result = engine.native_interpreter.Execute(
+            engine.native_code, start, fs.parameters, read, [&](u32 address, u32 value) {
+                if (address == 0x157 || address == 0x158) {
+                    dma_read = true;
+                }
+                if (use_memo) {
+                    engine.front_writes.emplace_back(address, value);
+                }
+                return emit(address, value);
+            });
+        // Remember the call only if its effects depend on nothing but its parameters and the data
+        // RAM words it read: no register reads, no DMA reads, and unchanged macro code.
+        if (use_memo && result.success && !dma_read && !engine.native_interpreter.read_registers &&
+            !engine.native_interpreter.reread_data_ram &&
+            code_generation == engine.native_code_generation) {
+            engine.front_memo.Store(start, fs.parameters, engine.native_interpreter.data_ram_reads,
+                                    engine.native_interpreter.data_ram_writes, engine.front_writes);
+        }
 #endif
         if (!result.success) {
             engine.native_execution_failed = true;

@@ -265,7 +265,9 @@ struct MacroEngine {
     std::shared_ptr<TuringMacroJit> native_jit;
     MacroMemoPairs native_writes;
     u64 native_calls{};
-
+    /// The split front thread's own memo (Maxwell3D::FrontRunMacro), apart from the back's.
+    BasicMacroMemo<::Common::unordered_map<u64, u32, MacroMemoHash>> front_memo;
+    MacroMemoPairs front_writes;
 };
 
 struct NativeMacroContext {
