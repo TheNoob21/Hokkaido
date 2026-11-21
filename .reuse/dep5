@@ -190,3 +190,11 @@ License: GPL-3.0-or-later
 Comment: CPM.cmake has had additional modifications from crueter to better work with CPMUtil
          https://git.crueter.xyz/CMake/CPMUtil
          https://git.crueter.xyz/CMake/Modules
+
+Files: src/video_core/host_shaders/sgsr2_convert.comp
+       src/video_core/host_shaders/sgsr2_upscale.comp
+       src/video_core/host_shaders/sgsr2.LICENSE
+Copyright: 2023-2024 Qualcomm Innovation Center, Inc.
+License: BSD-3-Clause
+Comment: Ported from SnapdragonGameStudios/snapdragon-gsr at
+         d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e, glsl_2_pass_cs.

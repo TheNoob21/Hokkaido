@@ -1,0 +1,111 @@
+#version 450
+#define REQUEST_NDC_Y_UP 1
+
+//============================================================================================================
+//
+//
+//                  Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
+//                              SPDX-License-Identifier: BSD-3-Clause
+//
+//============================================================================================================
+
+// Modified for Hokkaido: the motion input comes from the emulator's camera and actor motion pass.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 1) uniform highp sampler2D InputColor;
+layout(binding = 2) uniform highp sampler2D InputDepth;
+layout(binding = 3) uniform highp sampler2D InputVelocity;
+layout(binding = 4, rgba16f) uniform writeonly mediump image2D MotionDepthClipAlphaBuffer;
+layout(binding = 5, r32ui) uniform writeonly highp uimage2D YCoCgColor;
+
+layout(std140, binding = 0) uniform Params
+{
+    uvec2                renderSize;
+    uvec2                displaySize;
+    vec2                 ViewportSizeInverse;
+    vec2                 displaySizeRcp;
+    vec2                 jitterOffset;
+    vec4                 clipToPrevClip[4];
+    float                preExposure;
+    float                cameraFovAngleHor;
+    float                cameraNear;
+    float                MinLerpContribution;
+    uint                 bSameCamera;
+    uint                 reset;
+} params;
+
+
+void main()
+{
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, params.renderSize))) return;
+    mediump float Exposure_co_rcp = params.preExposure;
+    vec2 ViewportSizeInverse = params.ViewportSizeInverse.xy;
+    uvec2 InputPos = gl_GlobalInvocationID.xy;
+
+    vec2 gatherCoord = vec2(gl_GlobalInvocationID.xy) * ViewportSizeInverse;
+    vec2 ViewportUV = gatherCoord + vec2(0.5) * ViewportSizeInverse;
+
+    //derived from ffx_fsr2_reconstruct_dilated_velocity_and_previous_depth.h
+    //FindNearestDepth
+
+    vec4 topleft = textureGather(InputDepth, gatherCoord, 0);
+    vec2 v10 = vec2(ViewportSizeInverse.x*2.0, 0.0);
+    vec4 topRight = textureGather(InputDepth,(gatherCoord+v10), 0);
+    vec2 v12 = vec2(0.0, ViewportSizeInverse.y*2.0);
+    vec4 bottomLeft = textureGather(InputDepth,(gatherCoord+v12), 0);
+    vec2 v14 = vec2(ViewportSizeInverse.x*2.0, ViewportSizeInverse.y*2.0);
+    vec4 bottomRight = textureGather(InputDepth,(gatherCoord+v14), 0);
+    float maxC = min(min(min(topleft.y,topRight.x),bottomLeft.z),bottomRight.w);
+    float topleft4 = min(min(min(topleft.y,topleft.x),topleft.z),topleft.w);
+    float topLeftMax9 = min(bottomLeft.w,min(min(maxC,topleft4),topRight.w));
+
+    float depthclip = 0.0;
+    if (maxC < 1.0 - 1.0e-05f)
+    {
+        float topRight4 = min(min(min(topRight.y,topRight.x),topRight.z),topRight.w);
+        float bottomLeft4 = min(min(min(bottomLeft.y,bottomLeft.x),bottomLeft.z),bottomLeft.w);
+        float bottomRight4 = min(min(min(bottomRight.y,bottomRight.x),bottomRight.z),bottomRight.w);
+
+        float Wdepth = 0.0;
+        float Ksep = 1.37e-05f;
+        float Kfov = params.cameraFovAngleHor;
+        float diagonal_length = length(vec2(params.renderSize));
+        float Ksep_Kfov_diagonal = Ksep * Kfov * diagonal_length;
+
+        float Depthsep = Ksep_Kfov_diagonal * (1.0 - maxC);
+        float EPSILON = 1.19e-07f;
+        Wdepth += clamp((Depthsep / (abs(maxC - topleft4) + EPSILON)), 0.0, 1.0);
+        Wdepth += clamp((Depthsep / (abs(maxC - topRight4) + EPSILON)), 0.0, 1.0);
+        Wdepth += clamp((Depthsep / (abs(maxC - bottomLeft4) + EPSILON)), 0.0, 1.0);
+        Wdepth += clamp((Depthsep / (abs(maxC - bottomRight4) + EPSILON)), 0.0, 1.0);
+        depthclip = clamp(1.0f - Wdepth*0.25, 0.0, 1.0);
+    }
+
+    // Shared OoT camera reprojection plus the visible Link overlay, in render pixels.
+    // SGSR2 uses current-minus-previous clip motion with Y up, not pixel velocity.
+    vec2 pixels = texelFetch(InputVelocity, ivec2(InputPos), 0).xy;
+    vec2 motion = pixels * vec2(-2.0, 2.0) * ViewportSizeInverse;
+
+    ////////////compute luma
+    mediump vec3 Colorrgb = texelFetch(InputColor, ivec2(InputPos), 0).xyz;
+
+    ///simple tonemap
+    float ColorMax = max(max(Colorrgb.x, Colorrgb.y), Colorrgb.z) + Exposure_co_rcp;
+    Colorrgb /= vec3(ColorMax);
+
+    vec3 Colorycocg;
+    Colorycocg.x = 0.25 * (Colorrgb.x + 2.0 * Colorrgb.y + Colorrgb.z);
+    Colorycocg.y = clamp(0.5 * Colorrgb.x + 0.5 - 0.5 * Colorrgb.z, 0.0, 1.0);
+    Colorycocg.z = clamp(Colorycocg.x + Colorycocg.y - Colorrgb.x, 0.0, 1.0);
+
+    //now color YCoCG all in the range of [0,1]
+    uint x11 = uint(Colorycocg.x * 2047.5);
+    uint y11 = uint(Colorycocg.y * 2047.5);
+    uint z10 = uint(Colorycocg.z * 1023.5);
+
+    imageStore(YCoCgColor, ivec2(gl_GlobalInvocationID.xy), uvec4(((x11 << 21u) | (y11 << 10u)) | z10));
+
+    mediump vec4 v29 = vec4(motion, depthclip, ColorMax);
+    imageStore(MotionDepthClipAlphaBuffer, ivec2(gl_GlobalInvocationID.xy), v29);
+}
