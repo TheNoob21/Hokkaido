@@ -84,7 +84,11 @@ public:
         ++changes;
         // Mario Brothership reallocates a lot of times, so use aggressive pre-alloc sizes
         // std::vector<T> by default uses quadratic growth, but that isn't even enough to satisfy brothership
-        const size_t num_descriptors = ((limit + 0x80000) & (~0x7ffff)) + 1;
+        size_t num_descriptors = ((limit + 0x80000) & (~0x7ffff)) + 1;
+        // Never shrink: a limit that alternates between sizes shrank the vectors and then grew
+        // them again, value-initialising up to 16 MiB of fresh memory on each refresh. Entries
+        // past the current limit are never read.
+        num_descriptors = (std::max)(num_descriptors, descriptors.size());
         read_descriptors.resize(Common::DivCeil(num_descriptors, 64U));
         ClearReadDescriptors();
         invalidated = false;
