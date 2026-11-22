@@ -62,8 +62,9 @@ struct BypassState {
     std::atomic<bool> output_replaced{}; ///< the latest output pass was replaced
 };
 
-/// SGSR2 (video_core/sgsr2.h) replaces the output pass as well, whatever this setting says, and
-/// the frames it cannot build take the No sharpening copy.
+/// SGSR2 (video_core/sgsr2.h) replaces the update's output pass as well, whatever this setting
+/// says, and the frames it cannot build take the No sharpening copy. The base game keeps its own
+/// anti-aliasing under SGSR2 unless this setting is No sharpening (KeplerCompute).
 inline bool BypassEnabled(u64 program_id) {
     return program_id == ProgramId && (Settings::values.oot_anti_aliasing.GetValue() ==
                                            Settings::OotAntiAliasing::NoSharpening ||

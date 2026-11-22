@@ -1128,6 +1128,21 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
     if (native_key != OutputProgramKey && !base_output) {
         return false;
     }
+    // SGSR2 replaces only the update's output pass. With SGSR2 selected the base game keeps its
+    // own anti-aliasing, unless its setting is No sharpening.
+    if (base_output && VideoCommon::Sgsr2::Selected()) {
+        if (Settings::values.oot_anti_aliasing.GetValue() !=
+            Settings::OotAntiAliasing::NoSharpening) {
+            bypass->output_replaced.store(false, std::memory_order_relaxed);
+            static bool logged = false;
+            if (!std::exchange(logged, true)) {
+                LOG_INFO(HW_GPU, "Ocarina of Time: SGSR2 is not used by the base game; it keeps "
+                                 "its own anti-aliasing");
+            }
+            return false;
+        }
+        rasterizer->OotSgsr2Fallback("base game output pass");
+    }
     // The base game can run its tonemap at a lower resolution than the output.
     const auto output = ConstBuffer0Image(OutputImageHandleOffset);
     if (!output || output->format != Texture::TextureFormat::B10G11R11 || output->Address() == 0 ||
@@ -1187,8 +1202,6 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
     // SGSR2 was written for an equal-size input; the base game's smaller tonemap keeps the
     // bilinear copy.
     const bool sgsr2 = !base_output && VideoCommon::Sgsr2::Selected();
-    if (base_output && VideoCommon::Sgsr2::Selected())
-        rasterizer->OotSgsr2Fallback("the base game's tonemap is smaller than its output");
     const bool copied = (sgsr2 && rasterizer->AccelerateOotSgsr2(source, destination, config)) ||
                         rasterizer->AccelerateSurfaceCopy(source, destination, config);
     bypass->output_replaced.store(copied, std::memory_order_relaxed);
