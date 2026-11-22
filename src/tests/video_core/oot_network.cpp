@@ -18,7 +18,10 @@ TEST_CASE("Ocarina of Time tonemap shaders are recognized", "[video_core][oot_ne
 TEST_CASE("Ocarina of Time network bypass follows the setting and the game",
           "[video_core][oot_network]") {
     auto& setting = Settings::values.oot_anti_aliasing;
+    auto& filter = Settings::values.scaling_filter;
     const auto previous = setting.GetValue();
+    const auto previous_filter = filter.GetValue();
+    filter.SetValue(Settings::ScalingFilter::Bilinear);
 
     setting.SetValue(Settings::OotAntiAliasing::Game);
     CHECK_FALSE(BypassEnabled(ProgramId));
@@ -27,9 +30,12 @@ TEST_CASE("Ocarina of Time network bypass follows the setting and the game",
     CHECK(BypassEnabled(ProgramId));
     CHECK_FALSE(BypassEnabled(0x0400C3F00006E000ULL));
 
-    setting.SetValue(Settings::OotAntiAliasing::Sgsr2);
+    // SGSR2 replaces the output pass whatever the game's anti-aliasing setting says.
+    setting.SetValue(Settings::OotAntiAliasing::Game);
+    filter.SetValue(Settings::ScalingFilter::Sgsr2);
     CHECK(BypassEnabled(ProgramId));
     CHECK_FALSE(BypassEnabled(0x0400C3F00006E000ULL));
 
     setting.SetValue(previous);
+    filter.SetValue(previous_filter);
 }

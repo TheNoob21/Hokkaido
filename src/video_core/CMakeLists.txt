@@ -275,6 +275,7 @@ add_library(video_core STATIC
     vulkan_common/vma.h
     vulkan_common/vulkan.h
 
+    sgsr2.h
     shader_cache.cpp
     shader_cache.h
     shader_environment.cpp

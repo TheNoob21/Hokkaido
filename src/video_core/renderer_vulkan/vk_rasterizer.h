@@ -319,7 +319,7 @@ private:
     VideoCommon::OotTemporal::FailureLatch oot_sgsr_failures;
     VideoCommon::OotTemporal::ResetReason oot_sgsr_reset{
         VideoCommon::OotTemporal::ResetReason::FirstUse};
-    Settings::OotAntiAliasing oot_last_aa{Settings::OotAntiAliasing::Game};
+    bool sgsr2_was_selected{};
     std::optional<u64> oot_camera_sample_frame;
     struct OcarinaMotionTrace {
         const Tegra::MemoryManager* camera_channel{};

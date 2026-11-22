@@ -10,6 +10,7 @@
 #include "common/common_types.h"
 #include "common/settings.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/sgsr2.h"
 
 // The Legend of Zelda: Ocarina of Time's anti-aliasing. After tonemapping, the game runs a
 // single-frame tensor network on the tonemapped image and an output pass that sharpens the result
@@ -61,11 +62,12 @@ struct BypassState {
     std::atomic<bool> output_replaced{}; ///< the latest output pass was replaced
 };
 
+/// SGSR2 (video_core/sgsr2.h) replaces the output pass as well, whatever this setting says, and
+/// the frames it cannot build take the No sharpening copy.
 inline bool BypassEnabled(u64 program_id) {
-    return program_id == ProgramId &&
-           (Settings::values.oot_anti_aliasing.GetValue() ==
-                Settings::OotAntiAliasing::NoSharpening ||
-            Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::Sgsr2);
+    return program_id == ProgramId && (Settings::values.oot_anti_aliasing.GetValue() ==
+                                           Settings::OotAntiAliasing::NoSharpening ||
+                                       Sgsr2::Selected());
 }
 
 } // namespace VideoCommon::OotNetwork

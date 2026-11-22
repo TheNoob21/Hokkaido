@@ -39,6 +39,7 @@
 #include "video_core/macro_turing_jit.h"
 #endif
 #include "video_core/rasterizer_interface.h"
+#include "video_core/sgsr2.h"
 #include "video_core/textures/decoders.h"
 
 namespace Tegra::Engines {
@@ -1115,8 +1116,7 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
         tonemapped = bypass->tonemapped;
     }
     if (tonemapped.Address() == 0) {
-        if (native_key == OutputProgramKey &&
-            Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::Sgsr2)
+        if (native_key == OutputProgramKey && VideoCommon::Sgsr2::Selected())
             rasterizer->OotSgsr2Fallback("no tonemapped color");
         return false;
     }
@@ -1136,7 +1136,7 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
         tonemapped.tile_mode.is_pitch_linear || tonemapped.width == 0 || tonemapped.height == 0 ||
         (base_output ? tonemapped.width > output->Width() || tonemapped.height > output->Height()
                      : tonemapped.width != output->Width() || tonemapped.height != output->Height())) {
-        if (Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::Sgsr2)
+        if (VideoCommon::Sgsr2::Selected())
             rasterizer->OotSgsr2Fallback("unexpected network images");
         bypass->output_replaced.store(false, std::memory_order_relaxed);
         static bool warned = false;
@@ -1186,8 +1186,7 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
     };
     // SGSR2 was written for an equal-size input; the base game's smaller tonemap keeps the
     // bilinear copy.
-    const bool sgsr2 = !base_output && Settings::values.oot_anti_aliasing.GetValue() ==
-                                           Settings::OotAntiAliasing::Sgsr2;
+    const bool sgsr2 = !base_output && VideoCommon::Sgsr2::Selected();
     const bool copied = (sgsr2 && rasterizer->AccelerateOotSgsr2(source, destination, config)) ||
                         rasterizer->AccelerateSurfaceCopy(source, destination, config);
     bypass->output_replaced.store(copied, std::memory_order_relaxed);

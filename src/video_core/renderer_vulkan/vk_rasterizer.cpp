@@ -70,6 +70,7 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/sgsr2.h"
 #include "video_core/shader_cache.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/textures/texture.h"
@@ -3137,8 +3138,7 @@ bool RasterizerVulkan::OcarinaTemporalEnabled() const {
         return true;
     }
 #endif
-    return program_id == VideoCommon::OotNetwork::ProgramId &&
-           Settings::values.oot_anti_aliasing.GetValue() == Settings::OotAntiAliasing::Sgsr2;
+    return program_id == VideoCommon::OotNetwork::ProgramId && VideoCommon::Sgsr2::Selected();
 }
 
 /// Capture the two camera matrices from a draw targeting the scene color and depth. Terrain and
@@ -3511,12 +3511,12 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 }
 
 void RasterizerVulkan::TickFrame() {
-    const auto aa = Settings::values.oot_anti_aliasing.GetValue();
-    if (aa != oot_last_aa) {
+    const bool sgsr2_selected = VideoCommon::Sgsr2::Selected();
+    if (sgsr2_selected != sgsr2_was_selected) {
         oot_sgsr_reset = VideoCommon::OotTemporal::ResetReason::SettingChange;
         if (oot_sgsr2)
             oot_sgsr2->Reset(oot_sgsr_reset);
-        oot_last_aa = aa;
+        sgsr2_was_selected = sgsr2_selected;
         oot_camera_sample_frame.reset();
         oot_sgsr_depth.reset();
     }

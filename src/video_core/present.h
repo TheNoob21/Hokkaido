@@ -6,7 +6,10 @@
 #include "common/settings.h"
 
 static inline Settings::ScalingFilter GetScalingFilter() {
-    return Settings::values.scaling_filter.GetValue();
+    // SGSR2 runs inside the frame of a game that supports it (video_core/sgsr2.h); the window is
+    // scaled with SGSR1 EdgeDir.
+    const auto filter = Settings::values.scaling_filter.GetValue();
+    return filter == Settings::ScalingFilter::Sgsr2 ? Settings::ScalingFilter::SgsrEdge : filter;
 }
 
 static inline Settings::AntiAliasing GetAntiAliasing() {
