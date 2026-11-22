@@ -22,7 +22,6 @@
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/oot_network.h"
-#include "video_core/oot_temporal.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -36,6 +35,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/sgsr2.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -306,7 +306,8 @@ private:
     boost::container::static_vector<VkSampler, MAX_TEXTURES> sampler_handles;
 
     u32 draw_counter = 0;
-    std::unique_ptr<class OotSgsr2> oot_sgsr2;
+    std::unique_ptr<class Sgsr2Pass> sgsr2;
+    std::unique_ptr<class OotSgsr2Provider> oot_sgsr2_motion;
     u64 oot_tonemap_frame{};
     const Tegra::MemoryManager* oot_tonemap_channel{};
     std::optional<Tegra::Texture::TICEntry> oot_sgsr_depth;
@@ -316,9 +317,8 @@ private:
     float oot_horizontal_fov{};
     std::array<u32, 2> oot_sgsr_host_extent{};
     std::vector<std::string_view> oot_sgsr_logged_reasons; ///< outcomes already logged
-    VideoCommon::OotTemporal::FailureLatch oot_sgsr_failures;
-    VideoCommon::OotTemporal::ResetReason oot_sgsr_reset{
-        VideoCommon::OotTemporal::ResetReason::FirstUse};
+    VideoCommon::Sgsr2::FailureLatch oot_sgsr_failures;
+    VideoCommon::Sgsr2::ResetReason oot_sgsr_reset{VideoCommon::Sgsr2::ResetReason::FirstUse};
     bool sgsr2_was_selected{};
     std::optional<u64> oot_camera_sample_frame;
     struct OcarinaMotionTrace {

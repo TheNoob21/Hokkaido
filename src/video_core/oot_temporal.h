@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <optional>
 
+#include "video_core/sgsr2.h"
+
+// Ocarina of Time's camera for SGSR2 (video_core/sgsr2.h): reprojection between its view
+// projection matrices, and the camera cuts that drop the history.
 namespace VideoCommon::OotTemporal {
 using Matrix = std::array<float, 16>;
 
@@ -63,85 +67,6 @@ constexpr std::array<float, 2> SgsrMotion(std::array<float, 2> pixels,
     return {-2.0f * pixels[0] / extent[0], 2.0f * pixels[1] / extent[1]};
 }
 
-struct Stamp {
-    std::uint64_t frame{};
-    const void* channel{};
-    std::array<unsigned, 2> extent{};
-    bool present{};
-};
-
-inline const char* Association(const Stamp& output, const Stamp& color, const Stamp& camera,
-                               const Stamp& depth) {
-    if (!color.present)
-        return "no tonemapped color";
-    if (!camera.present)
-        return "no scene camera";
-    if (!depth.present)
-        return "no scene depth";
-    for (const auto& sample : {color, camera, depth}) {
-        if (sample.frame != output.frame)
-            return "different frame";
-        if (sample.channel != output.channel)
-            return "different channel";
-        if (sample.extent != output.extent || !sample.extent[0] || !sample.extent[1])
-            return "different extent";
-    }
-    return nullptr;
-}
-
-struct History {
-    Stamp stamp{};
-    unsigned scale{};
-    Matrix camera{};
-};
-
-enum class ResetReason : unsigned {
-    None,
-    FirstUse,
-    Fallback,
-    SettingChange,
-    ExtentChange,
-    ScaleChange,
-    FrameDiscontinuity,
-    ChannelChange,
-    CameraDiscontinuity,
-    CameraCut,
-    InvalidCamera,
-    VulkanFailure,
-    Count
-};
-
-constexpr const char* ResetName(ResetReason reason) {
-    switch (reason) {
-    case ResetReason::None:
-        return "none";
-    case ResetReason::FirstUse:
-        return "first-use";
-    case ResetReason::Fallback:
-        return "fallback";
-    case ResetReason::SettingChange:
-        return "setting-change";
-    case ResetReason::ExtentChange:
-        return "extent-change";
-    case ResetReason::ScaleChange:
-        return "scale-change";
-    case ResetReason::FrameDiscontinuity:
-        return "frame-discontinuity";
-    case ResetReason::ChannelChange:
-        return "channel-change";
-    case ResetReason::CameraDiscontinuity:
-        return "camera-discontinuity";
-    case ResetReason::CameraCut:
-        return "camera-cut";
-    case ResetReason::InvalidCamera:
-        return "invalid-camera";
-    case ResetReason::VulkanFailure:
-        return "vulkan-failure";
-    default:
-        return "unknown";
-    }
-}
-
 // Dimensionless clip anchors: center and four interior corners, at about 100 and 1000 near
 // distances for a long-range GL projection. No world-unit/origin-dependent VP entry threshold.
 // A majority at either depth moving at least half a viewport diagnoses a large camera jump.
@@ -184,63 +109,52 @@ inline std::optional<bool> ReprojectionChanged(const Matrix& from, const Matrix&
     return false;
 }
 
-inline ResetReason HistoryResetReason(const History& before, const Stamp& now, unsigned scale,
-                                      const Matrix& current, const Matrix& previous,
-                                      ResetReason invalidated) {
-    if (!before.stamp.present)
-        return ResetReason::FirstUse;
-    if (invalidated != ResetReason::None)
-        return invalidated;
-    if (now.extent != before.stamp.extent)
-        return ResetReason::ExtentChange;
-    if (scale != before.scale)
-        return ResetReason::ScaleChange;
-    if (now.channel != before.stamp.channel)
-        return ResetReason::ChannelChange;
-    if (now.frame != before.stamp.frame + 1)
-        return ResetReason::FrameDiscontinuity;
+/// Why the history can't continue into this frame as the camera sees it: invalid matrices, a
+/// previous camera that does not continue the last recorded frame's current one (last), or a cut
+/// between the previous and the current camera.
+inline Sgsr2::ResetReason CameraResetReason(const Matrix& last, const Matrix& current,
+                                            const Matrix& previous) {
     for (size_t i = 0; i < current.size(); ++i) {
         if (!std::isfinite(current[i]) || !std::isfinite(previous[i]))
-            return ResetReason::InvalidCamera;
+            return Sgsr2::ResetReason::InvalidCamera;
     }
-    if (previous != before.camera) {
-        const auto mismatch = ReprojectionChanged(previous, before.camera, true);
+    if (previous != last) {
+        const auto mismatch = ReprojectionChanged(previous, last, true);
         if (!mismatch)
-            return ResetReason::InvalidCamera;
+            return Sgsr2::ResetReason::InvalidCamera;
         if (*mismatch)
-            return ResetReason::CameraDiscontinuity;
+            return Sgsr2::ResetReason::CameraDiscontinuity;
     }
     const auto cut = ReprojectionChanged(current, previous, false);
     if (!cut)
-        return ResetReason::InvalidCamera;
-    return *cut ? ResetReason::CameraCut : ResetReason::None;
+        return Sgsr2::ResetReason::InvalidCamera;
+    return *cut ? Sgsr2::ResetReason::CameraCut : Sgsr2::ResetReason::None;
 }
 
-/// After Limit Vulkan failures in a row without a successful record, SGSR2 stays off for the
-/// session and the frames take the No sharpening path.
-struct FailureLatch {
-    static constexpr unsigned Limit = 3;
-    unsigned failures{};
-    bool latched{};
-    bool OnVulkanFailure() {
-        if (latched)
-            return false;
-        failures = std::min(failures + 1, Limit);
-        if (failures < Limit)
-            return false;
-        latched = true;
-        return true;
-    }
-    void OnSuccess() {
-        if (!latched)
-            failures = 0;
-    }
+/// The last recorded frame, as far as the history is concerned.
+struct History {
+    Sgsr2::Stamp stamp{};
+    unsigned scale{};
+    Matrix camera{};
 };
 
-inline bool ResetHistory(const History& before, const Stamp& now, unsigned scale,
+/// The rule the SGSR2 pass and this camera apply together: the pass's own reasons first
+/// (Sgsr2::StreamResetReason), then the camera's.
+inline Sgsr2::ResetReason HistoryResetReason(const History& before, const Sgsr2::Stamp& now,
+                                             unsigned scale, const Matrix& current,
+                                             const Matrix& previous,
+                                             Sgsr2::ResetReason invalidated) {
+    const auto stream =
+        Sgsr2::StreamResetReason(before.stamp, before.scale, now, scale, invalidated);
+    if (stream != Sgsr2::ResetReason::None)
+        return stream;
+    return CameraResetReason(before.camera, current, previous);
+}
+
+inline bool ResetHistory(const History& before, const Sgsr2::Stamp& now, unsigned scale,
                          const Matrix& current, const Matrix& previous, bool invalidated) {
     return HistoryResetReason(before, now, scale, current, previous,
-                              invalidated ? ResetReason::Fallback : ResetReason::None) !=
-           ResetReason::None;
+                              invalidated ? Sgsr2::ResetReason::Fallback
+                                          : Sgsr2::ResetReason::None) != Sgsr2::ResetReason::None;
 }
 } // namespace VideoCommon::OotTemporal

@@ -46,7 +46,6 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
-#include "video_core/oot_temporal.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/framebuffer_clear_layers.h"
@@ -66,6 +65,7 @@
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_sgsr2.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -1686,9 +1686,9 @@ VideoCommon::OotNetwork::BypassState* RasterizerVulkan::OotNetworkBypass() {
 
 void RasterizerVulkan::OotSgsr2Fallback(const char* reason) {
     oot_sgsr_host_extent = {};
-    oot_sgsr_reset = VideoCommon::OotTemporal::ResetReason::Fallback;
-    if (oot_sgsr2)
-        oot_sgsr2->Reset(oot_sgsr_reset);
+    oot_sgsr_reset = VideoCommon::Sgsr2::ResetReason::Fallback;
+    if (sgsr2)
+        sgsr2->Reset(oot_sgsr_reset);
     LogOotSgsr2Association(reason);
 }
 
@@ -1713,11 +1713,11 @@ void RasterizerVulkan::LogOotSgsr2Association(const char* reason) {
 bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface& src,
                                           const Tegra::Engines::Fermi2D::Surface& dst,
                                           const Tegra::Engines::Fermi2D::Config& config) {
-    using namespace VideoCommon::OotTemporal;
+    using namespace VideoCommon::Sgsr2;
     const auto fail = [this](const char* reason, ResetReason reset = ResetReason::Fallback) {
         oot_sgsr_reset = reset;
-        if (oot_sgsr2)
-            oot_sgsr2->Reset(oot_sgsr_reset);
+        if (sgsr2)
+            sgsr2->Reset(oot_sgsr_reset);
         LogOotSgsr2Association(reason);
         return false;
     };
@@ -1813,23 +1813,36 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
                     failure = "missing temporal image handles";
                     return false;
                 }
-                if (!oot_sgsr2)
-                    oot_sgsr2 =
-                        std::make_unique<OotSgsr2>(device, scheduler, descriptor_pool,
-                                                   compute_pass_descriptor_queue, memory_allocator);
+                if (!sgsr2)
+                    sgsr2 = std::make_unique<Sgsr2Pass>(device, scheduler, descriptor_pool,
+                                                        compute_pass_descriptor_queue,
+                                                        memory_allocator);
+                if (!oot_sgsr2_motion)
+                    oot_sgsr2_motion = std::make_unique<OotSgsr2Provider>(
+                        device, scheduler, descriptor_pool, compute_pass_descriptor_queue,
+                        memory_allocator);
                 failure = "motion transform or scheduler slot unavailable";
-                const bool ok = oot_sgsr2->Record(
-                    color_handle, depth_view.DepthView(), target_handle, extent, oot_motion.current,
-                    oot_motion.previous, mesh, render_trace_frame, gpu_memory,
-                    (resolution.up_scale << 16) | resolution.down_shift, oot_horizontal_fov);
+                oot_sgsr2_motion->SetFrame(oot_motion.current, oot_motion.previous, std::move(mesh),
+                                           oot_horizontal_fov);
+                const bool ok = sgsr2->Record(
+                    {
+                        .color = color_handle,
+                        .depth = depth_view.DepthView(),
+                        .target = target_handle,
+                        .extent = extent,
+                        .frame = render_trace_frame,
+                        .channel = gpu_memory,
+                        .scale = (resolution.up_scale << 16) | resolution.down_shift,
+                    },
+                    *oot_sgsr2_motion);
                 if (!ok)
-                    failure = oot_sgsr2->FailureReason();
+                    failure = sgsr2->FailureReason();
                 return ok;
             });
         if (!recorded)
             return fail(failure);
         oot_sgsr_failures.OnSuccess();
-        oot_sgsr_reset = oot_sgsr2->LastResetReason();
+        oot_sgsr_reset = sgsr2->LastResetReason();
         LogOotSgsr2Association("none");
         return true;
     } catch (const vk::Exception& error) {
@@ -3513,9 +3526,9 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 void RasterizerVulkan::TickFrame() {
     const bool sgsr2_selected = VideoCommon::Sgsr2::Selected();
     if (sgsr2_selected != sgsr2_was_selected) {
-        oot_sgsr_reset = VideoCommon::OotTemporal::ResetReason::SettingChange;
-        if (oot_sgsr2)
-            oot_sgsr2->Reset(oot_sgsr_reset);
+        oot_sgsr_reset = VideoCommon::Sgsr2::ResetReason::SettingChange;
+        if (sgsr2)
+            sgsr2->Reset(oot_sgsr_reset);
         sgsr2_was_selected = sgsr2_selected;
         oot_camera_sample_frame.reset();
         oot_sgsr_depth.reset();

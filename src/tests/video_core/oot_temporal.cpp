@@ -7,7 +7,9 @@
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/gpu_tick_retirement.h"
 #include "video_core/oot_temporal.h"
+#include "video_core/sgsr2.h"
 using namespace VideoCommon::OotTemporal;
+using namespace VideoCommon::Sgsr2;
 
 TEST_CASE("OoT SGSR2 clip motion reconstructs previous UV", "[video_core][oot_temporal]") {
     for (const auto extent : {std::array<unsigned, 2>{640, 360}, {1280, 720}, {853, 479}}) {
