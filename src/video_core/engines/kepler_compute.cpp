@@ -1187,6 +1187,8 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
     // SGSR2 was written for an equal-size input; the base game's smaller tonemap keeps the
     // bilinear copy.
     const bool sgsr2 = !base_output && VideoCommon::Sgsr2::Selected();
+    if (base_output && VideoCommon::Sgsr2::Selected())
+        rasterizer->OotSgsr2Fallback("the base game's tonemap is smaller than its output");
     const bool copied = (sgsr2 && rasterizer->AccelerateOotSgsr2(source, destination, config)) ||
                         rasterizer->AccelerateSurfaceCopy(source, destination, config);
     bypass->output_replaced.store(copied, std::memory_order_relaxed);

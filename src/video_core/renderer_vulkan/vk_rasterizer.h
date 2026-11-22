@@ -262,6 +262,7 @@ private:
     /// EDEN_NX2_PENDING_WRITE_TRACE: logs bound buffer ranges with collected, unapplied CPU writes.
     void TracePendingCpuWrites(bool compute, std::span<const u64> shader_hashes);
     void LogOotSgsr2Association(const char* reason);
+    bool HasSgsr2Provider() const;
     bool OcarinaTemporalEnabled() const;
     void TrackOcarinaDepth(const ComputePipeline& pipeline);
     void TrackOcarinaCamera();
@@ -320,6 +321,7 @@ private:
     VideoCommon::Sgsr2::FailureLatch oot_sgsr_failures;
     VideoCommon::Sgsr2::ResetReason oot_sgsr_reset{VideoCommon::Sgsr2::ResetReason::FirstUse};
     bool sgsr2_was_selected{};
+    bool sgsr2_fallback_logged{};
     std::optional<u64> oot_camera_sample_frame;
     struct OcarinaMotionTrace {
         const Tegra::MemoryManager* camera_channel{};

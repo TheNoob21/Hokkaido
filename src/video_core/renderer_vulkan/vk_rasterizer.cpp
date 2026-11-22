@@ -3154,6 +3154,11 @@ bool RasterizerVulkan::OcarinaTemporalEnabled() const {
     return program_id == VideoCommon::OotNetwork::ProgramId && VideoCommon::Sgsr2::Selected();
 }
 
+/// Games with an SGSR2 motion provider (vk_sgsr2.h). In the others SGSR2 is SGSR1 EdgeDir alone.
+bool RasterizerVulkan::HasSgsr2Provider() const {
+    return program_id == VideoCommon::OotNetwork::ProgramId;
+}
+
 /// Capture the two camera matrices from a draw targeting the scene color and depth. Terrain and
 /// materials draw with several vertex shaders, so any draw into a scene-sized target qualifies;
 /// the camera buffer's contents are checked below.
@@ -3532,6 +3537,13 @@ void RasterizerVulkan::TickFrame() {
         sgsr2_was_selected = sgsr2_selected;
         oot_camera_sample_frame.reset();
         oot_sgsr_depth.reset();
+    }
+    if (sgsr2_selected && program_id != 0 && !HasSgsr2Provider() &&
+        !std::exchange(sgsr2_fallback_logged, true)) {
+        LOG_INFO(Render_Vulkan,
+                 "SGSR2: no motion provider for this game ({:016X}), the window is scaled with "
+                 "SGSR1 EdgeDir only",
+                 program_id);
     }
     if (VideoCore::Nx2Debug::HasRequests()) {
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
