@@ -262,7 +262,7 @@ private:
     /// EDEN_NX2_PENDING_WRITE_TRACE: logs bound buffer ranges with collected, unapplied CPU writes.
     void TracePendingCpuWrites(bool compute, std::span<const u64> shader_hashes);
     void LogOotSgsr2Association(const char* reason);
-    bool HasSgsr2Provider() const;
+    static bool HasSgsr2Provider(u64 title_id);
     bool OcarinaTemporalEnabled() const;
     void TrackOcarinaDepth(const ComputePipeline& pipeline);
     void TrackOcarinaCamera();
