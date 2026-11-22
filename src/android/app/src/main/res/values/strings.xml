@@ -566,6 +566,7 @@
     <string name="renderer_resolution">Resolution (Handheld/Docked)</string>
     <string name="renderer_vsync">VSync mode</string>
     <string name="renderer_scaling_filter">Window adapting filter</string>
+    <string name="renderer_scaling_filter_description">Snapdragon GSR 2 (experimental) adds temporal anti-aliasing in games that support it (Ocarina of Time) and is Snapdragon GSR EdgeDir in the others. It can be much slower and may ghost moving objects.</string>
     <string name="fsr_sharpness">FSR/SGSR sharpness</string>
     <string name="fsr_sharpness_description">Determines how sharpened the image will look while using FSR or SGSR filters</string>
     <string name="renderer_anti_aliasing">Anti-aliasing method</string>
@@ -1208,8 +1209,7 @@
     <string name="frames_ahead_off">Off</string>
     <string name="frames_ahead_on">On</string>
     <string name="oot_anti_aliasing">Ocarina of Time anti-aliasing</string>
-    <string name="oot_anti_aliasing_description">No sharpening skips the game\'s anti-aliasing network, which is slow on phones, and shows the image without its strong sharpening. SGSR2 (experimental) is temporal anti-aliasing: it can be much slower, may ghost moving actors, and uses No sharpening when it cannot match the scene depth and camera.</string>
-    <string name="oot_anti_aliasing_sgsr2">SGSR2 (experimental)</string>
+    <string name="oot_anti_aliasing_description">No sharpening skips the game\'s anti-aliasing network, which is slow on phones, and shows the image without its strong sharpening. The Snapdragon GSR 2 window adapting filter replaces both.</string>
     <string name="oot_anti_aliasing_game">Game</string>
     <string name="oot_anti_aliasing_no_sharpening">No sharpening</string>
     <string name="scene_memory_cap">Limit memory during scene loads</string>
@@ -1258,6 +1258,7 @@
     <string name="scaling_filter_mmpx" translatable="false">MMPX</string>
     <string name="scaling_filter_sgsr" translatable="false">Snapdragon GSR</string>
     <string name="scaling_filter_sgsr_edge" translatable="false">Snapdragon GSR EdgeDir</string>
+    <string name="scaling_filter_sgsr2">Snapdragon GSR 2 (experimental)</string>
 
     <!-- Anti-Aliasing -->
     <string name="anti_aliasing_none">None</string>

@@ -141,6 +141,7 @@ class SettingsFragmentPresenter(
             context.getString(R.string.scaling_filter_sgsr),
             context.getString(R.string.scaling_filter_sgsr_edge),
             context.getString(R.string.scaling_filter_fsr3),
+            context.getString(R.string.scaling_filter_sgsr2),
         )
         return names.asSequence()
             .mapIndexedNotNull { index, name ->

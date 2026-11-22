@@ -280,6 +280,7 @@
         <item>@string/scaling_filter_sgsr</item>
         <item>@string/scaling_filter_sgsr_edge</item>
         <item>@string/scaling_filter_fsr3</item>
+        <item>@string/scaling_filter_sgsr2</item>
     </string-array>
 
     <integer-array name="rendererScalingFilterValues">
@@ -299,6 +300,7 @@
         <item>13</item>
         <item>14</item>
         <item>15</item>
+        <item>16</item>
     </integer-array>
 
     <string-array name="rendererAntiAliasingNames">
@@ -559,12 +561,10 @@
     <string-array name="ootAntiAliasingNames">
         <item>@string/oot_anti_aliasing_game</item>
         <item>@string/oot_anti_aliasing_no_sharpening</item>
-        <item>@string/oot_anti_aliasing_sgsr2</item>
     </string-array>
     <integer-array name="ootAntiAliasingValues">
         <item>0</item>
         <item>1</item>
-        <item>2</item>
     </integer-array>
 
     <string-array name="framesAheadNames">

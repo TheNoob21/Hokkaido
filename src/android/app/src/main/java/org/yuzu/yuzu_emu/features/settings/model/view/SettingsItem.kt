@@ -625,6 +625,7 @@ abstract class SettingsItem(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_SCALING_FILTER,
                     titleId = R.string.renderer_scaling_filter,
+                    descriptionId = R.string.renderer_scaling_filter_description,
                     choicesId = R.array.rendererScalingFilterNames,
                     valuesId = R.array.rendererScalingFilterValues
                 )
