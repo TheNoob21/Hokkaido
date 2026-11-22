@@ -95,6 +95,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_uint8.comp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr2_convert.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sgsr2_depth_resample.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr2_upscale.comp
 
     # Snapdragon Game Super Resolution

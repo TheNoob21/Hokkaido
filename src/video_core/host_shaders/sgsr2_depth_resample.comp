@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+// The scene depth at SGSR2's render resolution, when it is not scaled like the color: the nearest
+// texel, as a blit with nearest filtering picks it (vk_sgsr2.cpp).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene_depth;
+layout(binding = 1, r32f) uniform writeonly image2D resampled;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = imageSize(resampled);
+    if (any(greaterThanEqual(pixel, extent))) {
+        return;
+    }
+    ivec2 source = textureSize(scene_depth, 0);
+    ivec2 texel = min(ivec2((vec2(pixel) + 0.5) * vec2(source) / vec2(extent)), source - 1);
+    imageStore(resampled, pixel, vec4(texelFetch(scene_depth, texel, 0).r));
+}

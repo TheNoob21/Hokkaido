@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <optional>
 
 #include "common/common_types.h"
 #include "video_core/host_shaders/sgsr2_convert_comp_spv.h"
+#include "video_core/host_shaders/sgsr2_depth_resample_comp_spv.h"
 #include "video_core/host_shaders/sgsr2_upscale_comp_spv.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -22,9 +24,9 @@ using VideoCommon::Sgsr2::ResetReason;
 constexpr VkImageSubresourceRange RANGE{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr VkImageUsageFlags USAGE =
     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-/// SGSR2's two passes take twelve descriptor entries; the rest is room for the provider's motion
-/// pass, so that no Acquire in between has to wait for the worker.
-constexpr size_t DESCRIPTOR_ENTRIES = 16;
+/// SGSR2's passes take up to fourteen descriptor entries (two for a depth resample); the rest is
+/// room for the provider's motion pass, so that no Acquire in between has to wait for the worker.
+constexpr size_t DESCRIPTOR_ENTRIES = 20;
 
 struct alignas(16) Params {
     std::array<u32, 2> render_size;
@@ -68,6 +70,20 @@ constexpr auto TEMPLATES = [] {
 }();
 constexpr DescriptorBankInfo BANK{.uniform_buffers = 1, .textures = 3, .images = 2, .score = 6};
 
+constexpr std::array DEPTH_BINDINGS{
+    VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+};
+constexpr std::array DEPTH_TEMPLATES{
+    VkDescriptorUpdateTemplateEntry{0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0,
+                                    sizeof(DescriptorUpdateEntry)},
+    VkDescriptorUpdateTemplateEntry{1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                    sizeof(DescriptorUpdateEntry), sizeof(DescriptorUpdateEntry)},
+};
+constexpr DescriptorBankInfo DEPTH_BANK{.textures = 1, .images = 1, .score = 2};
+
 VkImageMemoryBarrier ImageBarrier(VkImage image, VkImageLayout old_layout, VkAccessFlags src,
                                   VkAccessFlags dst) {
     return {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -108,8 +124,10 @@ struct Image {
 class Pass final : public ComputePass {
 public:
     Pass(const Device& device_, Scheduler& scheduler_, DescriptorPool& pool_,
+         vk::Span<VkDescriptorSetLayoutBinding> bindings,
+         vk::Span<VkDescriptorUpdateTemplateEntry> templates, const DescriptorBankInfo& bank,
          std::span<const u32> code_)
-        : ComputePass(device_, scheduler_, pool_, BINDINGS, TEMPLATES, BANK, {}, code_) {}
+        : ComputePass(device_, scheduler_, pool_, bindings, templates, bank, {}, code_) {}
     bool Ready() const {
         return pipeline && layout && descriptor_template && descriptor_set_layout;
     }
@@ -139,7 +157,8 @@ struct HistoryImages {
 };
 struct FrameSlot {
     FrameSlot(const Device& device, MemoryAllocator& allocator, VkExtent2D extent_,
-              VkDescriptorSetLayout convert_layout, VkDescriptorSetLayout upscale_layout)
+              VkDescriptorSetLayout convert_layout, VkDescriptorSetLayout upscale_layout,
+              VkDescriptorSetLayout depth_layout)
         : extent{extent_}, converted{device, allocator, extent, VK_FORMAT_R16G16B16A16_SFLOAT},
           ycocg{device, allocator, extent, VK_FORMAT_R32_UINT} {
         uniform =
@@ -150,20 +169,20 @@ struct FrameSlot {
                                    MemoryUsage::Upload);
         const std::array sizes{
             VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6},
-            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7},
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5},
         };
         descriptor_pool = device.GetLogical().CreateDescriptorPool({
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 2,
+            .maxSets = 3,
             .poolSizeCount = static_cast<u32>(sizes.size()),
             .pPoolSizes = sizes.data(),
         });
-        const std::array layouts{convert_layout, upscale_layout};
+        const std::array layouts{convert_layout, upscale_layout, depth_layout};
         sets = descriptor_pool.Allocate({
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = *descriptor_pool,
-            .descriptorSetCount = 2,
+            .descriptorSetCount = static_cast<u32>(layouts.size()),
             .pSetLayouts = layouts.data(),
         });
         if (sets.IsOutOfPoolMemory())
@@ -176,6 +195,8 @@ struct FrameSlot {
     vk::Buffer uniform;
     vk::DescriptorPool descriptor_pool;
     vk::DescriptorSets sets;
+    /// The scene depth at extent, made the first time it is not scaled like the color.
+    std::optional<Image> depth;
     // Keep old extent generations alive until every scheduler tick using them completes.
     std::shared_ptr<HistoryImages> history;
 };
@@ -185,8 +206,15 @@ struct Sgsr2Pass::Impl {
     Impl(const Device& device_, Scheduler& scheduler_, DescriptorPool& pool,
          ComputePassDescriptorQueue& queue_, MemoryAllocator& allocator_)
         : device{device_}, scheduler{scheduler_}, queue{queue_}, allocator{allocator_},
-          convert{device, scheduler, pool, SGSR2_CONVERT_COMP_SPV},
-          upscale{device, scheduler, pool, SGSR2_UPSCALE_COMP_SPV} {
+          convert{device, scheduler, pool, BINDINGS, TEMPLATES, BANK, SGSR2_CONVERT_COMP_SPV},
+          upscale{device, scheduler, pool, BINDINGS, TEMPLATES, BANK, SGSR2_UPSCALE_COMP_SPV},
+          depth_resample{device,
+                         scheduler,
+                         pool,
+                         DEPTH_BINDINGS,
+                         DEPTH_TEMPLATES,
+                         DEPTH_BANK,
+                         SGSR2_DEPTH_RESAMPLE_COMP_SPV} {
         VkSamplerCreateInfo info{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                                  .magFilter = VK_FILTER_NEAREST,
                                  .minFilter = VK_FILTER_NEAREST,
@@ -203,7 +231,7 @@ struct Sgsr2Pass::Impl {
     Scheduler& scheduler;
     ComputePassDescriptorQueue& queue;
     MemoryAllocator& allocator;
-    Pass convert, upscale;
+    Pass convert, upscale, depth_resample;
     vk::Sampler point, linear;
     std::array<std::unique_ptr<FrameSlot>, 4> slots;
     std::shared_ptr<HistoryImages> history;
@@ -241,7 +269,8 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     };
     if (!frame.color || !frame.depth || !frame.target || !extent.width || !extent.height)
         return fail("null SGSR2 input handle or extent");
-    if (!s.point || !s.linear || !s.convert.Ready() || !s.upscale.Ready())
+    if (!s.point || !s.linear || !s.convert.Ready() || !s.upscale.Ready() ||
+        !s.depth_resample.Ready())
         return fail("missing SGSR2 sampler or pipeline");
     s.scheduler.GetMasterSemaphore().Refresh();
     const auto it = std::ranges::find_if(
@@ -250,7 +279,7 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
         return fail("SGSR2 scheduler slots busy");
     if (!*it || (*it)->extent.width != extent.width || (*it)->extent.height != extent.height)
         *it = std::make_unique<FrameSlot>(s.device, s.allocator, extent, s.convert.SetLayout(),
-                                          s.upscale.SetLayout());
+                                          s.upscale.SetLayout(), s.depth_resample.SetLayout());
     if (!s.history || s.history->extent.width != extent.width ||
         s.history->extent.height != extent.height) {
         s.history = std::make_shared<HistoryImages>(s.device, s.allocator, extent);
@@ -269,10 +298,51 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
             return fail("null or unbacked SGSR2 intermediate/history");
     }
     if (!slot.uniform || slot.uniform.Mapped().size() < sizeof(Params) || !slot.descriptor_pool ||
-        !slot.sets[0] || !slot.sets[1])
+        !slot.sets[0] || !slot.sets[1] || !slot.sets[2])
         return fail("missing SGSR2 uniform or descriptor set");
+    // A depth that is not scaled like the color (only one of them could be rescaled) is copied
+    // to the render resolution here; changing the scale of the game's own image instead made the
+    // texture cache re-create its views and framebuffers, and below 1x its full-size image, every
+    // time the game scaled it back.
+    const bool resample =
+        frame.depth_extent.width != extent.width || frame.depth_extent.height != extent.height;
+    if (resample) {
+        if (!slot.depth)
+            slot.depth.emplace(s.device, s.allocator, extent, VK_FORMAT_R32_SFLOAT);
+        if (!slot.depth->image || !slot.depth->view || slot.depth->image.IsUnbacked())
+            return fail("null or unbacked SGSR2 depth copy");
+    }
     s.queue.Acquire(s.scheduler, DESCRIPTOR_ENTRIES);
-    const Sgsr2Motion motion = provider.RecordMotion(frame.depth, extent);
+    s.scheduler.RequestOutsideRenderPassOperationContext();
+    VkImageView depth = frame.depth;
+    if (resample) {
+        const VkImage copy = *slot.depth->image;
+        s.scheduler.Record([copy](vk::CommandBuffer cmd) {
+            const VkMemoryBarrier inputs{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+            const VkImageMemoryBarrier output = ImageBarrier(
+                copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_ACCESS_NONE, VK_ACCESS_SHADER_WRITE_BIT);
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, inputs, {}, output);
+        });
+        s.queue.Acquire(s.scheduler, 2);
+        s.queue.AddSampledImage(frame.depth, *s.point);
+        s.queue.AddImage(*slot.depth->view);
+        s.depth_resample.Update(slot.sets[2], s.queue.UpdateData());
+        s.depth_resample.Record(s.scheduler, slot.sets[2], extent);
+        s.scheduler.Record([](vk::CommandBuffer cmd) {
+            const VkMemoryBarrier resampled{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                0, resampled);
+        });
+        depth = *slot.depth->view;
+    }
+    const Sgsr2Motion motion = provider.RecordMotion(depth, extent);
     if (!motion.view)
         return fail("motion resources or transform unavailable");
     // The history's own reasons come first, then the game's camera.
@@ -322,7 +392,7 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     s.queue.Acquire(s.scheduler, 6);
     s.queue.AddBuffer(*slot.uniform, 0, sizeof(Params));
     s.queue.AddSampledImage(frame.color, *s.point);
-    s.queue.AddSampledImage(frame.depth, *s.point);
+    s.queue.AddSampledImage(depth, *s.point);
     s.queue.AddSampledImage(motion.view, *s.point);
     s.queue.AddImage(*slot.converted.view);
     s.queue.AddImage(*slot.ycocg.view);

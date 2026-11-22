@@ -1742,13 +1742,16 @@ bool TextureCache<P>::OotTemporalImages(
     const auto rescaled = [&](ImageId id) {
         return True(slot_images[id].flags & ImageFlagBits::Rescaled);
     };
-    if (rescaled(src_id) || rescaled(dst_id) || rescaled(depth_id)) {
-        for (ImageId id : {src_id, dst_id, depth_id}) {
+    // The color and the target are scaled up together, as the No sharpening copy (BlitImage) does.
+    // The depth keeps its scale: SGSR2 copies it to the render resolution when it differs, and
+    // changing it here re-created its views and framebuffers whenever a later use scaled it back.
+    if (rescaled(src_id) != rescaled(dst_id)) {
+        for (ImageId id : {src_id, dst_id}) {
             if (!rescaled(id) && ImageCanRescale(slot_images[id]))
                 ScaleUp(slot_images[id]);
         }
     }
-    if (rescaled(src_id) != rescaled(depth_id) || rescaled(src_id) != rescaled(dst_id))
+    if (rescaled(src_id) != rescaled(dst_id))
         return false;
     for (ImageId id : {src_id, dst_id, depth_id}) {
         const auto& info = slot_images[id].info;

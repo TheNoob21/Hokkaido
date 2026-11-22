@@ -47,13 +47,14 @@ public:
 class Sgsr2Pass {
 public:
     struct Frame {
-        VkImageView color;   ///< Scene color, sampled at extent.
-        VkImageView depth;   ///< Scene depth (D32), sampled at extent.
-        VkImageView target;  ///< B10G11R11 storage view written at extent.
-        VkExtent2D extent;   ///< Render resolution of all three.
-        u64 frame;           ///< Frame number: a gap drops the history.
-        const void* channel; ///< GPU channel: a change drops the history.
-        unsigned scale;      ///< Resolution scaling: a change drops the history.
+        VkImageView color;       ///< Scene color, sampled at extent.
+        VkImageView depth;       ///< Scene depth (D32), sampled at depth_extent.
+        VkImageView target;      ///< B10G11R11 storage view written at extent.
+        VkExtent2D extent;       ///< Render resolution of the color and the target.
+        VkExtent2D depth_extent; ///< The depth is copied to extent when this differs.
+        u64 frame;               ///< Frame number: a gap drops the history.
+        const void* channel;     ///< GPU channel: a change drops the history.
+        unsigned scale;          ///< Resolution scaling: a change drops the history.
     };
 
     Sgsr2Pass(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
