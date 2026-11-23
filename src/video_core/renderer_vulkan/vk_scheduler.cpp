@@ -662,6 +662,10 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
     const Common::DkbCpuTrace::Registration trace_thread{Common::DkbCpuTrace::Role::VulkanWorker};
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     Common::SetCurrentThreadToPerformanceCores();
+    if (Settings::values.pin_gpu_threads.GetValue()) {
+        // Off the GPU front's and back's prime CPUs (eight-CPU, two-prime layout only).
+        Common::PinCurrentThread(Common::PinnedRole::Helper);
+    }
 
     const auto TryPopQueue{[this](auto& work) -> bool {
         if (work_queue.empty()) {

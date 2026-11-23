@@ -52,6 +52,10 @@ public:
             case ThreadPlacement::Background:
                 Common::SetCurrentThreadToBackgroundWork();
                 break;
+            case ThreadPlacement::BackgroundHelper:
+                Common::SetCurrentThreadToBackgroundWork();
+                Common::PinCurrentThread(PinnedRole::BackgroundHelper);
+                break;
             default:
                 Common::SetCurrentThreadToAllCores();
                 break;

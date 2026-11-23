@@ -76,13 +76,13 @@ public:
         return true;
     }
 
-    void Start(size_t threads) {
+    void Start(size_t threads,
+               Common::ThreadPlacement placement = Common::ThreadPlacement::Background) {
         if (started || stopped || tasks.empty() || threads == 0) {
             return;
         }
         started = true;
-        workers.reset(new Common::ThreadWorker(threads, "VkPipelinePrebuild", {},
-                                               Common::ThreadPlacement::Background));
+        workers.reset(new Common::ThreadWorker(threads, "VkPipelinePrebuild", {}, placement));
         for (auto& task : tasks) {
             workers->QueueWork(std::move(task));
         }

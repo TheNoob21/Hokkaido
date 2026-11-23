@@ -257,6 +257,10 @@ private:
         Common::SetCurrentThreadName("GPUFencingThread");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         Common::SetCurrentThreadToPerformanceCores();
+        if (Settings::values.pin_gpu_threads.GetValue()) {
+            // Off the GPU front's and back's prime CPUs (eight-CPU, two-prime layout only).
+            Common::PinCurrentThread(Common::PinnedRole::Helper);
+        }
 
         // Every fence the host GPU has already passed is released together: Switch 2 titles
         // signal thousands a second and the host GPU completes them in bursts, so each cache's

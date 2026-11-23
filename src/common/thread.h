@@ -103,6 +103,8 @@ enum class ThreadPlacement : u32 {
     Default = 0,
     Background = 1,
     Efficiency = 2,
+    /// Background, then PinCurrentThread(PinnedRole::BackgroundHelper)
+    BackgroundHelper = 3,
 };
 
 void SetCurrentThreadPriority(ThreadPriority new_priority);
@@ -112,15 +114,29 @@ void SetCurrentThreadToEfficiencyCores();
 void SetCurrentThreadToBackgroundWork();
 void SetCurrentThreadToAllCores();
 
-enum class PinnedRole : u32 { GpuFront, GpuBack, GuestCore };
+enum class PinnedRole : u32 {
+    GpuFront,
+    GpuBack,
+    GuestCore,
+    Helper,           ///< Vulkan worker, GPU fencing thread (Android only)
+    BackgroundHelper, ///< Pipeline build workers (Android only)
+};
 
 /// The experimental pin_gpu_threads setting (Windows and Linux): the split GPU thread's front and
 /// back each get a physical performance core of their own and the guest cores keep off those two.
 /// Skipped, with one log line, on CPUs with too few cores, with EDEN_HYBRID_CORES=0 (Windows), and
 /// on other hosts.
 /// On Android the front and back share the highest-capacity cores (at least two, and not every
-/// core) and the guest cores the caller pins keep to the other performance cores.
+/// core) and the guest cores the caller pins keep to the other performance cores. With eight CPUs
+/// of which two are prime and six in the guest set (Snapdragon 8 Elite), the back runs on the
+/// higher prime CPU and the front on the other, every guest core keeps to the guest set, and so
+/// do the helper roles.
 void PinCurrentThread(PinnedRole role);
+
+/// The guest cores (bit n: core n) whose host threads the caller pins as PinnedRole::GuestCore.
+/// Android: all six with the eight-CPU placement above, else 0x30 (guest cores 4 and 5). Other
+/// hosts: every core.
+[[nodiscard]] u32 GuestCorePinMask();
 
 void RefreshThreadPolicies();
 void PollThreadPolicies();

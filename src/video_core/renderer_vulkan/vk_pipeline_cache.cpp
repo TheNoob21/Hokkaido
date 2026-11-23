@@ -447,6 +447,13 @@ struct DeferredStages {
     std::array<std::vector<u32>, Maxwell::MaxShaderStage> reference_spirv;
 };
 
+// Pipeline build workers keep off the GPU front's and back's prime CPUs (Android, eight-CPU
+// two-prime layout only).
+Common::ThreadPlacement PipelineWorkerPlacement() {
+    return Settings::values.pin_gpu_threads.GetValue() ? Common::ThreadPlacement::BackgroundHelper
+                                                       : Common::ThreadPlacement::Background;
+}
+
 size_t GetTotalPipelineWorkers() {
     const size_t max_core_threads =
         std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
@@ -531,8 +538,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
       num_pipeline_workers{device.HasBrokenParallelShaderCompiling() ? 1ULL
                                                                      : GetTotalPipelineWorkers()},
       emission_budget{num_pipeline_workers},
-      workers(num_pipeline_workers, "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
-      serialization_thread(1, "VkPipelineSerialization", {}, Common::ThreadPlacement::Background),
+      workers(num_pipeline_workers, "VkPipelineBuilder", {}, PipelineWorkerPlacement()),
+      serialization_thread(1, "VkPipelineSerialization", {}, PipelineWorkerPlacement()),
       background_pipelines{64, 16 * 1024 * 1024, device.HasBrokenParallelShaderCompiling()} {
     const auto& float_control{device.FloatControlProperties()};
     const VkDriverId driver_id{device.GetDriverID()};
@@ -1374,7 +1381,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     if (stop_loading.stop_requested()) {
         background_pipelines.Stop();
     } else {
-        background_pipelines.Start(std::clamp<size_t>(num_pipeline_workers / 4, 1, 2));
+        background_pipelines.Start(std::clamp<size_t>(num_pipeline_workers / 4, 1, 2),
+                                   PipelineWorkerPlacement());
     }
 }
 
