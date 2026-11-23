@@ -17,6 +17,7 @@ using VideoCommon::ImageCopy;
 using VideoCommon::ImageFlagBits;
 using VideoCommon::ImageInfo;
 using VideoCommon::ImageType;
+using VideoCommon::MarkSubresourcesWrittenWhole;
 using VideoCore::Surface::PixelFormat;
 
 ImageInfo Info(PixelFormat format, u32 width, u32 height, s32 levels = 1, s32 layers = 1) {
@@ -26,6 +27,7 @@ ImageInfo Info(PixelFormat format, u32 width, u32 height, s32 levels = 1, s32 la
     info.size = {width, height, 1};
     info.resources.levels = levels;
     info.resources.layers = layers;
+    info.layer_stride = VideoCommon::CalculateLayerStride(info);
     return info;
 }
 
@@ -103,5 +105,78 @@ TEST_CASE("CopiesWriteWholeImage rejects rescaled and partly backed images",
         REQUIRE_FALSE(CopiesWriteWholeImage(dst, src, copies));
         src.flags &= ~flag;
         REQUIRE_FALSE(CopiesWriteWholeImage(dst, src, copies));
+    }
+}
+
+TEST_CASE("MarkSubresourcesWrittenWhole adds up layers copied from several images",
+          "[video_core][texture_cache]") {
+    const ImageBase dst(Info(RGBA, 5, 4, 1, 3), 0, 0);
+    const ImageBase src(Info(RGBA, 5, 4), 0, 0);
+    const auto layer_copy = [](s32 layer) {
+        ImageCopy copy = LevelCopy(0, 5, 4);
+        copy.dst_subresource.base_layer = layer;
+        return copy;
+    };
+    std::vector<u8> written(3);
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{layer_copy(0)}, written);
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{layer_copy(2)}, written);
+    REQUIRE(written == std::vector<u8>{1, 0, 1});
+    MarkSubresourcesWrittenWhole(dst, ImageBase(Info(PixelFormat::R32_FLOAT, 5, 4), 0, 0),
+                                 std::vector{layer_copy(1)}, written);
+    REQUIRE(written == std::vector<u8>{1, 0, 1});
+    ImageCopy partial = layer_copy(1);
+    partial.extent.width = 4;
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{partial}, written);
+    REQUIRE(written == std::vector<u8>{1, 0, 1});
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{layer_copy(1)}, written);
+    REQUIRE(written == std::vector<u8>{1, 1, 1});
+}
+
+TEST_CASE("MarkSubresourcesWrittenWhole preserves holes in mips and rejects unsafe images",
+          "[video_core][texture_cache]") {
+    const std::vector copies{LevelCopy(0, 8, 8, 2), LevelCopy(1, 4, 4)};
+    const ImageBase dst(Info(RGBA, 8, 8, 2, 2), 0, 0);
+    const ImageBase src(Info(RGBA, 8, 8, 2, 2), 0, 0);
+    std::vector<u8> written(4);
+    MarkSubresourcesWrittenWhole(dst, src, copies, written);
+    REQUIRE(written == std::vector<u8>{1, 1, 1, 0});
+    for (const ImageFlagBits flag : {ImageFlagBits::Rescaled, ImageFlagBits::TrimmedLevels,
+                                     ImageFlagBits::Unbacked, ImageFlagBits::UnwrittenSparse,
+                                     ImageFlagBits::SparseLayers, ImageFlagBits::SparseTiles}) {
+        ImageBase unsafe_src(Info(RGBA, 8, 8, 2, 2), 0, 0);
+        ImageBase unsafe_dst(Info(RGBA, 8, 8, 2, 2), 0, 0);
+        unsafe_src.flags |= flag;
+        std::ranges::fill(written, 0);
+        MarkSubresourcesWrittenWhole(dst, unsafe_src, copies, written);
+        REQUIRE(written == std::vector<u8>{0, 0, 0, 0});
+        unsafe_dst.flags |= flag;
+        MarkSubresourcesWrittenWhole(unsafe_dst, src, copies, written);
+        REQUIRE(written == std::vector<u8>{0, 0, 0, 0});
+    }
+    const ImageBase compressed(Info(PixelFormat::BC1_RGBA_UNORM, 8, 8), 0, 0);
+    std::vector<u8> compressed_written(1);
+    MarkSubresourcesWrittenWhole(compressed, compressed, std::vector{LevelCopy(0, 8, 8)},
+                                 compressed_written);
+    REQUIRE(compressed_written == std::vector<u8>{0});
+}
+
+TEST_CASE("MarkSubresourcesWrittenWhole covers actual per-layer join copies",
+          "[video_core][texture_cache]") {
+    const ImageInfo dst_info = Info(RGBA, 8, 8, 2, 3);
+    const ImageBase dst(dst_info, 0x10000, 0);
+    const ImageInfo src_info = Info(RGBA, 8, 8, 2);
+    std::vector<u8> written(6);
+    for (s32 layer = 0; layer < 3; ++layer) {
+        const ImageBase src(src_info, dst.gpu_addr + layer * dst_info.layer_stride, 0);
+        const auto base = dst.TryFindBase(src.gpu_addr);
+        REQUIRE(base.has_value());
+        REQUIRE(base->layer == layer);
+        const auto copies = VideoCommon::MakeShrinkImageCopies(dst_info, src_info, *base, 1, 0);
+        MarkSubresourcesWrittenWhole(dst, src, copies, written);
+        for (s32 mip = 0; mip < 2; ++mip) {
+            for (s32 index = 0; index < 3; ++index) {
+                REQUIRE(written[mip * 3 + index] == static_cast<u8>(index <= layer));
+            }
+        }
     }
 }
