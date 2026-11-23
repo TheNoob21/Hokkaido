@@ -222,6 +222,9 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
 
     DescriptorLayoutBuilder builder{device};
     builder.Add(info, VK_SHADER_STAGE_COMPUTE_BIT);
+    if (info.uses_routed_storage_array) {
+        builder.AddRoutedStorageArray(info, VK_SHADER_STAGE_COMPUTE_BIT);
+    }
 
     uses_push_descriptor = builder.CanUsePushDescriptor();
     uses_descriptor_buffer = builder.CanUseDescriptorBuffer() && descriptor_buffer_ring.IsValid();

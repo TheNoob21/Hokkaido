@@ -320,6 +320,7 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
     const Id struct_pointer{ctx.TypePointer(spv::StorageClass::StorageBuffer, struct_type)};
     type_def.array = struct_pointer;
     type_def.element = ctx.TypePointer(spv::StorageClass::StorageBuffer, type);
+    type_def.block = struct_type;
 
     u32 index{};
     for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
@@ -377,8 +378,18 @@ Id CasFunction(EmitContext& ctx, Operation operation, Id value_type) {
     return func;
 }
 
+/// Marks a pointer into a storage buffer chosen per invocation (descriptor indexing rules).
+void DecorateNonUniformStorage(EmitContext& ctx, Id id) {
+    if (ctx.non_uniform_ids.insert(id.value).second) {
+        ctx.Decorate(id, spv::Decoration::NonUniform);
+    }
+    ctx.uses_nonuniform_storage_buffer = true;
+}
+
+/// `non_uniform`: the buffer argument may be a different element of the routed storage buffer
+/// array in each invocation, so the word pointer is decorated NonUniform.
 Id CasLoop(EmitContext& ctx, Operation operation, Id array_pointer, Id element_pointer,
-           Id value_type, spv::Scope scope) {
+           Id value_type, spv::Scope scope, bool non_uniform = false) {
     const bool is_shared{scope == spv::Scope::Workgroup};
     const bool is_struct{!is_shared || ctx.uses_explicit_workgroup_layout};
     const Id cas_func{CasFunction(ctx, operation, value_type)};
@@ -403,6 +414,9 @@ Id CasLoop(EmitContext& ctx, Operation operation, Id array_pointer, Id element_p
         ctx.TypePointer(spv::StorageClass::Function, ctx.U32[1]), spv::StorageClass::Function)};
     const Id word_pointer{is_struct ? ctx.OpAccessChain(element_pointer, base, zero, index)
                                     : ctx.OpAccessChain(element_pointer, base, index)};
+    if (non_uniform) {
+        DecorateNonUniformStorage(ctx, word_pointer);
+    }
     ctx.OpStore(expected_var, ctx.OpLoad(ctx.U32[1], word_pointer));
     ctx.OpBranch(loop_header);
     ctx.AddLabel(loop_header);
@@ -498,6 +512,8 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineImageBuffers(program.info, image_binding);
     DefineTextures(program.info, texture_binding, bindings.texture_scaling_index);
     DefineImages(program.info, image_binding, bindings.image_scaling_index);
+    // After every other binding: the pipeline layout appends it the same way.
+    DefineRoutedStorageArray(program.info, storage_binding);
     DefineAttributeMemAccess(program.info);
     DefineWriteStorageCasLoopFunction(program.info);
     DefineGlobalMemoryFunctions(program);
@@ -974,6 +990,19 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     }
     using DefPtr = Id StorageDefinitions::*;
     const Id zero{u32_zero_value};
+    // Closest-base routing through the storage buffer array (DefineRoutedStorageArray): one
+    // access instead of one branch per buffer. Only the U32 view is in the array, so wider
+    // accesses take their word paths.
+    const bool routed_array{routed_ssbo_array.value != 0};
+    // Set while a callback runs on an element of that array: its pointers are non-uniform.
+    bool in_routed_array{};
+    const auto word_pointer{[&](Id ssbo_id, Id index) {
+        const Id pointer{OpAccessChain(storage_types.U32.element, ssbo_id, zero, index)};
+        if (in_routed_array) {
+            DecorateNonUniformStorage(*this, pointer);
+        }
+        return pointer;
+    }};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
                                auto&& callback) {
         AddLabel();
@@ -1043,6 +1072,30 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                 best_distance = OpSelect(U64, better, distance, best_distance);
                 best_index = OpSelect(U32[1], better, Const(static_cast<u32>(index)), best_index);
             }
+            if (routed_array && ssbo_member == &StorageDefinitions::U32) {
+                // The same buffer and offset as the branches below, reached by indexing the
+                // array with the buffer's index (one access for the driver to inline, not one
+                // per buffer). best_distance is addr minus that buffer's base, guarded as below.
+                const Id cond{OpLogicalAnd(
+                    U1, OpINotEqual(U1, best_index, Const(~0U)),
+                    OpULessThanEqual(U1, best_distance, Constant(U64, 0xffffffffULL)))};
+                const Id then_label{OpLabel()};
+                const Id else_label{OpLabel()};
+                OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
+                OpBranchConditional(cond, then_label, else_label);
+                AddLabel(then_label);
+                DecorateNonUniformStorage(*this, best_index);
+                const Id ssbo_id{
+                    OpAccessChain(storage_types.U32.array, routed_ssbo_array, best_index)};
+                DecorateNonUniformStorage(*this, ssbo_id);
+                const Id ssbo_offset{OpUConvert(U32[1], best_distance)};
+                const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
+                in_routed_array = true;
+                callback(word_pointer(ssbo_id, ssbo_index), ssbo_id, ssbo_index);
+                in_routed_array = false;
+                AddLabel(else_label);
+                return;
+            }
             for (size_t index = 0; index < num_buffers; ++index) {
                 access(index, bases[index],
                        OpIEqual(U1, best_index, Const(static_cast<u32>(index))));
@@ -1068,7 +1121,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const Id function_type{TypeFunction(type, U64)};
         const Id func_id{OpFunction(type, spv::FunctionControlMask::MaskNone, function_type)};
         const Id addr{OpFunctionParameter(U64)};
-        if (!profile.support_descriptor_aliasing && shift > 2) {
+        if (!profile.support_descriptor_aliasing && shift > 2 && !routed_array) {
             AddLabel();
             std::array<Id, 4> words;
             const u32 count = 1U << (shift - 2);
@@ -1083,8 +1136,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         // Buffers are bound at the device's storage buffer alignment (4 bytes on AMD), so an
         // aligned 8 or 16 byte guest access can start at any word of the binding and the vector
         // view (offset >> shift) would read the vector before it. Those accesses read the words
-        // of the buffer found for the address.
-        if (shift > 2 && profile.min_ssbo_alignment < (1U << shift)) {
+        // of the buffer found for the address. So do routed array accesses, which only have the
+        // U32 view (one routing for all the words, not one call per word).
+        if (shift > 2 && (profile.min_ssbo_alignment < (1U << shift) || routed_array)) {
             const u32 count = 1U << (shift - 2);
             define_body(&StorageDefinitions::U32, addr, storage_types.U32.element, 2,
                         [&](Id, Id ssbo_id, Id word_index) {
@@ -1092,8 +1146,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                             for (u32 i = 0; i < count; ++i) {
                                 const Id index{i == 0 ? word_index
                                                       : OpIAdd(U32[1], word_index, Const(i))};
-                                words[i] = OpLoad(U32[1], OpAccessChain(storage_types.U32.element,
-                                                                         ssbo_id, zero, index));
+                                words[i] = OpLoad(U32[1], word_pointer(ssbo_id, index));
                             }
                             OpReturnValue(
                                 OpCompositeConstruct(type, std::span{words}.first(count)));
@@ -1113,7 +1166,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const Id func_id{OpFunction(void_id, spv::FunctionControlMask::MaskNone, function_type)};
         const Id addr{OpFunctionParameter(U64)};
         const Id data{OpFunctionParameter(type)};
-        if (!profile.support_descriptor_aliasing && shift > 2) {
+        if (!profile.support_descriptor_aliasing && shift > 2 && !routed_array) {
             AddLabel();
             const u32 count = 1U << (shift - 2);
             for (u32 i = 0; i < count; ++i) {
@@ -1125,15 +1178,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpFunctionEnd();
             return func_id;
         }
-        if (shift > 2 && profile.min_ssbo_alignment < (1U << shift)) {
+        if (shift > 2 && (profile.min_ssbo_alignment < (1U << shift) || routed_array)) {
             const u32 count = 1U << (shift - 2);
             define_body(&StorageDefinitions::U32, addr, storage_types.U32.element, 2,
                         [&](Id, Id ssbo_id, Id word_index) {
                             for (u32 i = 0; i < count; ++i) {
                                 const Id index{i == 0 ? word_index
                                                       : OpIAdd(U32[1], word_index, Const(i))};
-                                OpStore(OpAccessChain(storage_types.U32.element, ssbo_id, zero,
-                                                      index),
+                                OpStore(word_pointer(ssbo_id, index),
                                         OpCompositeExtract(U32[1], data, i));
                             }
                             OpReturn();
@@ -1205,6 +1257,20 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
         const auto kind = static_cast<GlobalAtomic>(index);
         const Id type{kind == AddF32 ? F32[1] : U32[1]};
+        // CAS loops on an element of the routed array decorate their word pointer NonUniform,
+        // which the shared storage buffer loops (one uniform binding each) do not.
+        Id increment_cas{increment_cas_ssbo};
+        Id decrement_cas{decrement_cas_ssbo};
+        Id add_f32_cas{f32_add_cas};
+        if (routed_array && (kind == Inc || kind == Dec || kind == AddF32)) {
+            AddCapability(spv::Capability::VariablePointersStorageBuffer);
+            const Operation operation{kind == Inc   ? Operation::Increment
+                                      : kind == Dec ? Operation::Decrement
+                                                    : Operation::FPAdd};
+            const Id cas{CasLoop(*this, operation, storage_types.U32.array,
+                                 storage_types.U32.element, type, spv::Scope::Device, true)};
+            (kind == Inc ? increment_cas : kind == Dec ? decrement_cas : add_f32_cas) = cas;
+        }
         const Id func_id{OpFunction(type, spv::FunctionControlMask::MaskNone,
                                     TypeFunction(type, U64, type))};
         const Id addr{OpFunctionParameter(U64)};
@@ -1225,13 +1291,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                         case Xor: OpReturnValue(atomic(&Sirit::Module::OpAtomicXor)); break;
                         case Exchange: OpReturnValue(atomic(&Sirit::Module::OpAtomicExchange)); break;
                         case Inc:
-                            OpReturnValue(OpFunctionCall(U32[1], increment_cas_ssbo, word, value, ssbo));
+                            OpReturnValue(OpFunctionCall(U32[1], increment_cas, word, value, ssbo));
                             break;
                         case Dec:
-                            OpReturnValue(OpFunctionCall(U32[1], decrement_cas_ssbo, word, value, ssbo));
+                            OpReturnValue(OpFunctionCall(U32[1], decrement_cas, word, value, ssbo));
                             break;
                         case AddF32:
-                            OpReturnValue(OpFunctionCall(F32[1], f32_add_cas, word, value, ssbo));
+                            OpReturnValue(OpFunctionCall(F32[1], add_f32_cas, word, value, ssbo));
                             break;
                         case Count: break;
                         }
@@ -1676,6 +1742,30 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
         ++binding;
         ++scaling_index;
     }
+}
+
+void EmitContext::DefineRoutedStorageArray(Info& info, u32& binding) {
+    // The binding must follow every other one, which only one shared counter guarantees.
+    if (!profile.unified_descriptor_binding ||
+        !UsesRoutedStorageArray(info, runtime_info.routed_storage_array, profile.support_int64)) {
+        return;
+    }
+    // An array of the U32 view's blocks (DefineStorageBuffers always defines that view). Arrays
+    // of Block structs take no ArrayStride.
+    const u32 count{static_cast<u32>(info.storage_buffers_descriptors.size())};
+    const Id array_type{TypeArray(storage_types.U32.block, Const(count))};
+    const Id pointer_type{TypePointer(spv::StorageClass::StorageBuffer, array_type)};
+    routed_ssbo_array = AddGlobalVariable(pointer_type, spv::StorageClass::StorageBuffer);
+    Decorate(routed_ssbo_array, spv::Decoration::Binding, binding);
+    Decorate(routed_ssbo_array, spv::Decoration::DescriptorSet, 0U);
+    Name(routed_ssbo_array, "ssbo_routed");
+    if (profile.supported_spirv >= 0x00010400) {
+        interfaces.push_back(routed_ssbo_array);
+    }
+    AddCapability(spv::Capability::StorageBufferArrayDynamicIndexing);
+    info.uses_routed_storage_array = true;
+    info.routed_storage_array_binding = binding;
+    ++binding;
 }
 
 void EmitContext::DefineInputs(const IR::Program& program) {

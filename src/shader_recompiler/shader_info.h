@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -364,6 +365,11 @@ struct Info {
     /// Native global accesses whose pointer is chosen at run time: every storage buffer descriptor
     /// is a candidate and its bound length (not an NVN size word) limits the range.
     bool native_global_bounds{};
+    /// Set by the SPIR-V backend when native_global_bounds accesses index one array over every
+    /// storage buffer (UsesRoutedStorageArray) at routed_storage_array_binding. The pipeline adds
+    /// that binding, reading the storage buffers' own descriptors again.
+    bool uses_routed_storage_array{};
+    u32 routed_storage_array_binding{};
     bool uses_atomic_image_u32{};
     bool uses_shadow_lod{};
     bool uses_rescaling_uniform{};
@@ -405,6 +411,20 @@ u32 NumDescriptors(const Descriptors& descriptors) {
     return num;
 }
 
+/// Whether closest-base routing (native_global_bounds) indexes one array over the storage
+/// buffers instead of branching to each of them. Drivers inline every routed function at each
+/// call site, so the branches grow as accesses times buffers: Mesa's Turnip took seconds and
+/// hundreds of MiB per shader. `enabled` is RuntimeInfo::routed_storage_array, set only for
+/// compute pipelines on devices with non-uniform storage buffer indexing.
+[[nodiscard]] inline bool UsesRoutedStorageArray(const Info& info, bool enabled,
+                                                 bool support_int64) {
+    if (!enabled || !support_int64 || !info.uses_global_memory || !info.native_global_bounds) {
+        return false;
+    }
+    const auto& buffers{info.storage_buffers_descriptors};
+    return buffers.size() >= 2 &&
+           std::ranges::all_of(buffers, [](const auto& desc) { return desc.count == 1; });
+}
 
 /// Operations of a handle program, a stack machine over 32-bit words. Operands follow the
 /// operation code in the program; values are popped right operand first.
