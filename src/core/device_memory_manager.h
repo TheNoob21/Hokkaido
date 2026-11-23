@@ -57,6 +57,7 @@ public:
 
     /// Marks the memory behind [address, address + size) cold (Common::HostMemory::HintCold),
     /// from a low-priority thread: data the host GPU has its own copy of, e.g. uploaded textures.
+    /// Does nothing on Android.
     void HintCold(DAddr address, size_t size);
 
     DAddr Allocate(size_t size);

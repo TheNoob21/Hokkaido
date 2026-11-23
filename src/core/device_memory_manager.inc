@@ -250,6 +250,14 @@ DeviceMemoryManager<Traits>::~DeviceMemoryManager() = default;
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::HintCold(DAddr address, size_t size) {
+#ifdef __ANDROID__
+    // Off on Android. Every 600 frames the texture and buffer caches hint the guest memory they
+    // uploaded, which pages it out, and the GPU threads read much of it again soon after: in
+    // Ocarina of Time on an Adreno 830 phone one 1.4 s freeze had 127k major faults on the GPU
+    // back thread right after 1.8 GB was paged out in 10 s, and the madvise batches held presents
+    // back for up to 1.3 s. The hints on GPU-only regions are not affected.
+    return;
+#endif
     struct Run {
         u64 physical_offset;
         VAddr virtual_address; ///< 0: no CPU mapping known
