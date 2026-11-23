@@ -12,6 +12,7 @@
 #endif
 #if defined(__linux__)
 #include <climits>
+#include <ctime>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -46,8 +47,9 @@ inline u64 NowNs() {
 }
 
 #if defined(__linux__)
-inline void Futex(std::atomic<u32>& word, int op, u32 value) {
-    (void)syscall(SYS_futex, reinterpret_cast<u32*>(&word), op, value, nullptr, nullptr, 0);
+inline void Futex(std::atomic<u32>& word, int op, u32 value,
+                  const struct timespec* timeout = nullptr) {
+    (void)syscall(SYS_futex, reinterpret_cast<u32*>(&word), op, value, timeout, nullptr, 0);
 }
 #endif
 
@@ -57,7 +59,9 @@ inline void Futex(std::atomic<u32>& word, int op, u32 value) {
 /// again. A waker changes `word` before it calls Wake*.
 inline void Sleep(std::atomic<u32>& word, u32 seen) {
 #if defined(__linux__)
-    Futex(word, FUTEX_WAIT_PRIVATE, seen);
+    // At most 100 ms: a missed wake-up then costs a stutter, not a freeze.
+    static constexpr timespec timeout{.tv_sec = 0, .tv_nsec = 100'000'000};
+    Futex(word, FUTEX_WAIT_PRIVATE, seen, &timeout);
 #else
     word.wait(seen, std::memory_order_seq_cst);
 #endif
