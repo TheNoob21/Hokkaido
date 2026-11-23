@@ -118,6 +118,8 @@ enum class PinnedRole : u32 { GpuFront, GpuBack, GuestCore };
 /// back each get a physical performance core of their own and the guest cores keep off those two.
 /// Skipped, with one log line, on CPUs with too few cores, with EDEN_HYBRID_CORES=0 (Windows), and
 /// on other hosts.
+/// On Android the front and back share the highest-capacity cores (at least two, and not every
+/// core) and the guest cores the caller pins keep to the other performance cores.
 void PinCurrentThread(PinnedRole role);
 
 void RefreshThreadPolicies();

@@ -110,6 +110,12 @@ enum class CoreGroup {
     Unrestricted,
     Performance,
     Efficiency,
+    /// The cores of the highest capacity (the split GPU thread's front and back)
+    Prime,
+    /// The performance cores other than the prime ones (guest cores 4 and 5). Without a suitable
+    /// set, the group the thread had before: Unrestricted when ADPF took it, else Performance.
+    GuestNonPrimeAdpf,
+    GuestNonPrimeNoAdpf,
 };
 
 struct ThreadPolicy {
@@ -130,6 +136,8 @@ struct CpuTopologyState {
     cpu_set_t allowed{};
     cpu_set_t performance{};
     cpu_set_t efficiency{};
+    cpu_set_t prime{};
+    cpu_set_t guest_nonprime{};
     bool separated = false;
     bool initialized = false;
 
@@ -248,6 +256,8 @@ void ComputeTopologyLocked(CpuTopologyState& state) {
     CPU_ZERO(&state.allowed);
     CPU_ZERO(&state.performance);
     CPU_ZERO(&state.efficiency);
+    CPU_ZERO(&state.prime);
+    CPU_ZERO(&state.guest_nonprime);
 
     if (sched_getaffinity(getpid(), sizeof(state.allowed), &state.allowed) != 0) {
         LOG_WARNING(Common, "Could not query process CPU affinity: {}",
@@ -286,6 +296,11 @@ void ComputeTopologyLocked(CpuTopologyState& state) {
     });
 
     const s64 fastest = cores.front().weight;
+    for (const auto& core : cores) {
+        if (core.weight == fastest) {
+            CPU_SET(core.cpu, &state.prime);
+        }
+    }
     size_t taken = 0;
     for (const auto& core : cores) {
         const bool fast_enough =
@@ -298,6 +313,21 @@ void ComputeTopologyLocked(CpuTopologyState& state) {
     }
     if (taken == 0) {
         return;
+    }
+
+    // Guest cores kept off the prime cores need a complete ranking and at least four
+    // performance cores besides them.
+    if (cores.size() == static_cast<size_t>(CPU_COUNT(&state.allowed)) &&
+        CPU_COUNT(&state.prime) > 0 && CPU_COUNT(&state.prime) < CPU_COUNT(&state.allowed)) {
+        for (const auto& core : cores) {
+            if (CPU_ISSET(core.cpu, &state.performance) && !CPU_ISSET(core.cpu, &state.prime)) {
+                CPU_SET(core.cpu, &state.guest_nonprime);
+            }
+        }
+        if (static_cast<size_t>(CPU_COUNT(&state.guest_nonprime)) <
+            ANDROID_MINIMUM_PERFORMANCE_CORES) {
+            CPU_ZERO(&state.guest_nonprime);
+        }
     }
 
     for (s32 cpu = 0; cpu < total; ++cpu) {
@@ -333,12 +363,41 @@ void RefreshTopologyLocked(CpuTopologyState& state) {
     }
 }
 
+// Whether the prime cores can take the GPU front and back: two cores or more, and not every core.
+bool PrimeIsUsableLocked(const CpuTopologyState& state) {
+    return CPU_COUNT(&state.prime) >= 2 && CPU_COUNT(&state.prime) < CPU_COUNT(&state.allowed);
+}
+
 bool ApplyCoreGroupLocked(CpuTopologyState& state, pid_t tid, CoreGroup group,
                           bool* gone = nullptr) {
-    const bool restrict_group = group != CoreGroup::Unrestricted && state.separated;
+    if (group == CoreGroup::GuestNonPrimeAdpf || group == CoreGroup::GuestNonPrimeNoAdpf) {
+        // The group the thread had before is kept for topology refreshes without a suitable set.
+        group = group == CoreGroup::GuestNonPrimeAdpf ? CoreGroup::Unrestricted
+                                                      : CoreGroup::Performance;
+        if (static_cast<size_t>(CPU_COUNT(&state.guest_nonprime)) >=
+            ANDROID_MINIMUM_PERFORMANCE_CORES) {
+            if (sched_setaffinity(tid, sizeof(state.guest_nonprime), &state.guest_nonprime) == 0) {
+                return true;
+            }
+            if (errno == ESRCH) {
+                if (gone != nullptr) {
+                    *gone = true;
+                }
+                return false;
+            }
+            LOG_WARNING(Common, "Could not keep guest core thread {} off the prime cores: {}", tid,
+                        ::Common::GetLastErrorMsg());
+        }
+    }
+    // Prime restricts even where the performance group spans every core (no separation).
+    const bool restrict_group = group == CoreGroup::Prime
+                                    ? PrimeIsUsableLocked(state)
+                                    : group != CoreGroup::Unrestricted && state.separated;
     const cpu_set_t* mask = &state.allowed;
     if (restrict_group) {
-        mask = group == CoreGroup::Performance ? &state.performance : &state.efficiency;
+        mask = group == CoreGroup::Prime         ? &state.prime
+               : group == CoreGroup::Performance ? &state.performance
+                                                 : &state.efficiency;
     }
     if (CPU_COUNT(mask) == 0) {
         return false;
@@ -370,11 +429,18 @@ bool KernelPreservesRequestedAffinity() {
 
 void SnapshotCanaryLocked(CpuTopologyState& state) {
     state.canary_valid = false;
-    if (!state.separated) {
+    // Without separation only the prime pin restricts a thread (all eight cores of a Snapdragon
+    // 8 Elite are performance cores): a GPU thread on the prime cores is the canary then.
+    const bool prime_only = !state.separated;
+    if (prime_only && !PrimeIsUsableLocked(state)) {
         return;
     }
     for (const auto& policy : state.policies) {
-        if (policy.group == CoreGroup::Unrestricted) {
+        // A guest core that ADPF took is unrestricted when its set is unsuitable: not a canary
+        // (it would hide a widened GPU thread mask).
+        if (policy.group == CoreGroup::Unrestricted ||
+            policy.group == CoreGroup::GuestNonPrimeAdpf ||
+            (prime_only && policy.group != CoreGroup::Prime)) {
             continue;
         }
         cpu_set_t mask;
@@ -438,6 +504,50 @@ void RememberCurrentThreadNice(pid_t tid, s32 nice_value) {
     ThreadPolicy& policy = AcquirePolicyLocked(state, tid);
     policy.nice_value = nice_value;
     policy.has_nice = true;
+}
+
+std::string CpuList(const cpu_set_t& set) {
+    std::string list;
+    for (s32 cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) {
+            list += list.empty() ? std::to_string(cpu) : "," + std::to_string(cpu);
+        }
+    }
+    return list.empty() ? std::string{"none"} : list;
+}
+
+struct AndroidPinning {
+    bool gpu;   ///< GPU front and back on the prime cores
+    bool guest; ///< Guest cores 4 and 5 on the other performance cores
+};
+
+// Read once, at the first pinned thread.
+const AndroidPinning& Pinning() {
+    static const AndroidPinning pinning = [] {
+        CpuTopologyState& state = State();
+        bool usable{};
+        std::string prime;
+        std::string guest;
+        {
+            std::scoped_lock lock{state.topology_mutex};
+            EnsureTopologyLocked(state);
+            usable = PrimeIsUsableLocked(state);
+            prime = CpuList(state.prime);
+            guest = CpuList(state.guest_nonprime);
+        }
+        if (!usable) {
+            LOG_WARNING(Common,
+                        "GPU thread pinning skipped: prime CPUs {} (needs 2 or more, not all)",
+                        prime);
+            return AndroidPinning{.gpu = false, .guest = false};
+        }
+        LOG_INFO(Common,
+                 "GPU thread pinning: front and back on prime CPUs {}, guest cores 4 and 5 on "
+                 "CPUs {}",
+                 prime, guest);
+        return AndroidPinning{.gpu = true, .guest = true};
+    }();
+    return pinning;
 }
 } // Anonymous namespace
 #endif
@@ -777,6 +887,28 @@ void PinCurrentThread(PinnedRole role) {
                                                                  : plan.guest;
     if (!cpus.empty()) {
         SetCurrentThreadAffinity(cpus);
+    }
+#elif defined(__ANDROID__)
+    // The front and back share the cores of the highest capacity, and the guest cores the callers
+    // pin (4 and 5) run on the other performance cores. On a Snapdragon 8 Elite handheld (prime
+    // CPUs 6 and 7) Ocarina of Time ran 10% faster that way than with those guest cores on every
+    // CPU, the GPU threads on 6 and 7 both times.
+    const AndroidPinning& pinning = Pinning();
+    if (role == PinnedRole::GuestCore) {
+        if (!pinning.guest) {
+            return;
+        }
+        // The fallback for an unsuitable set is the group SetCurrentThreadToPerformanceCores
+        // gave the thread, which depends on ADPF taking it.
+        const bool adpf = ADPF::AddCurrentThread(ADPF::Session::Render);
+        SetCurrentThreadCoreGroup(adpf ? CoreGroup::GuestNonPrimeAdpf
+                                       : CoreGroup::GuestNonPrimeNoAdpf);
+    } else {
+        if (!pinning.gpu) {
+            return;
+        }
+        ADPF::AddCurrentThread(ADPF::Session::Render);
+        SetCurrentThreadCoreGroup(CoreGroup::Prime);
     }
 #else
     (void)role;

@@ -180,7 +180,15 @@ void CpuManager::RunThread(std::stop_token token, std::size_t core) {
     Common::SetCurrentThreadName(name.c_str());
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     Common::SetCurrentThreadToPerformanceCores();
-    if (Settings::values.pin_gpu_threads.GetValue()) {
+#ifdef __ANDROID__
+    // Android keeps only guest cores 4 and 5 off the GPU threads' cores: the placement measured on
+    // a Snapdragon 8 Elite handheld. Guest cores 0 to 3 stay where
+    // SetCurrentThreadToPerformanceCores put them.
+    const bool pin_guest_core = is_multicore && (core == 4 || core == 5);
+#else
+    const bool pin_guest_core = true;
+#endif
+    if (Settings::values.pin_gpu_threads.GetValue() && pin_guest_core) {
         Common::PinCurrentThread(Common::PinnedRole::GuestCore);
     }
     auto& data = core_data[core];
