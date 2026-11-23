@@ -251,7 +251,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         }
     }
     std::unique_lock lk{m_guard};
+    m_idle_waiting = true;
     m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
+    m_idle_waiting = false;
 }
 
 bool PhysicalCore::IsInterrupted() const {
@@ -259,26 +261,34 @@ bool PhysicalCore::IsInterrupted() const {
 }
 
 void PhysicalCore::Interrupt() {
-    // Lock core context.
-    std::scoped_lock lk{m_guard};
+    // Waking a core is a futex system call even when nothing sleeps (bionic), and the woken
+    // core then waited for this lock: 7 to 13 % of the guest cores' time in Ocarina of Time
+    // went to RescheduleCores' interrupts. Only Idle waits on m_on_interrupt, and it sets
+    // m_idle_waiting under the lock before it checks the flag, so a core that is not waiting
+    // sees m_is_interrupted itself.
+    bool wake;
+    {
+        // Lock core context.
+        std::scoped_lock lk{m_guard};
 
-    // Load members.
-    auto* arm_interface = m_arm_interface;
-    auto* thread = m_current_thread;
+        // Load members.
+        auto* arm_interface = m_arm_interface;
+        auto* thread = m_current_thread;
 
-    // Add interrupt flag.
-    m_is_interrupted = true;
+        // Add interrupt flag.
+        m_is_interrupted = true;
 
-    // Interrupt ourselves.
-    m_on_interrupt.notify_one();
+        // Interrupt ourselves, once the lock is released.
+        wake = m_idle_waiting;
 
-    // If there is no thread running, we are done.
-    if (arm_interface == nullptr) {
-        return;
+        // Interrupt the CPU if a thread is running.
+        if (arm_interface != nullptr) {
+            arm_interface->SignalInterrupt(thread);
+        }
     }
-
-    // Interrupt the CPU.
-    arm_interface->SignalInterrupt(thread);
+    if (wake) {
+        m_on_interrupt.notify_one();
+    }
 }
 
 void PhysicalCore::ClearInterrupt() {

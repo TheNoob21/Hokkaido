@@ -73,6 +73,7 @@ private:
     Core::ArmInterface* m_arm_interface{};
     KThread* m_current_thread{};
     std::atomic<bool> m_is_interrupted{};
+    bool m_idle_waiting{}; ///< Idle waits on m_on_interrupt (guarded by m_guard)
     bool m_is_single_core{};
 };
 
