@@ -127,7 +127,7 @@ void GpuSplit::Stop() {
     }
     back_thread.request_stop();
     wake.fetch_add(1, std::memory_order_seq_cst);
-    wake.notify_one();
+    Common::Nx2Wait::WakeOne(wake);
     back_thread.join();
     active = false;
     // The split is static and outlives the emulation session. The next session's back thread
@@ -150,6 +150,7 @@ void GpuSplit::Stop() {
     consumed.store(0, std::memory_order_relaxed);
     back_waiting.store(false, std::memory_order_relaxed);
     front_waiting.store(false, std::memory_order_relaxed);
+    front_target.store(0, std::memory_order_relaxed);
 }
 
 u64* GpuSplit::ReserveSlow(size_t words) {
@@ -194,7 +195,7 @@ void GpuSplit::Publish() {
     published.store(write_position, std::memory_order_seq_cst);
     if (back_waiting.load(std::memory_order_seq_cst)) {
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        Common::Nx2Wait::WakeOne(wake);
     }
 }
 
@@ -277,20 +278,42 @@ bool GpuSplit::WaitFor(u64 target, DrainSite site) {
 }
 
 void GpuSplit::Backoff(u32 spins, u64 target) {
-    if (spins < 16384) {
+    // std::atomic::wait (libc++) called sched_yield for the whole of a long wait: the back stores
+    // `consumed` more often than its 64 us of polling, and each store started that again (38 % of
+    // the front in Ocarina of Time). Spinning 16384 pauses first also kept the package hot. The
+    // front now spins with isb for 150 us from the start of the wait, then sleeps until the back
+    // has consumed `target`.
+    constexpr u64 SpinNs = 150'000;
+    if (spins == 0) {
+        backoff_start_ns = Common::Nx2Wait::NowNs();
+        backoff_sleep = false;
+    }
+    // A drain past `consumed` waits for the back's idle hook (BackQuiet), which stores no new
+    // position and wakes nobody: spin.
+    if (consumed.load(std::memory_order_acquire) >= target) {
         Pause();
         return;
+    }
+    if (!backoff_sleep) {
+        if ((spins & 63) != 63 || Common::Nx2Wait::NowNs() - backoff_start_ns < SpinNs) {
+            Pause();
+            return;
+        }
+        backoff_sleep = true;
     }
     if (!back_running.load(std::memory_order_acquire)) {
         std::this_thread::yield();
         return;
     }
-    // A long wait sleeps until the back stores a new position (port of #161's front_wake): the
-    // back checks front_waiting after each store, the front checks the position after setting it.
+    // NotifyFront reads front_waiting, then front_target, after each store of `consumed`; the
+    // front stores both before it reads `consumed` again (all seq_cst): one of them sees the
+    // other. The back bumps front_wake when it stops, after back_running.
+    front_target.store(target, std::memory_order_seq_cst);
     front_waiting.store(true, std::memory_order_seq_cst);
     const u32 seen = front_wake.load(std::memory_order_seq_cst);
-    if (consumed.load(std::memory_order_seq_cst) < target) {
-        front_wake.wait(seen, std::memory_order_seq_cst);
+    if (consumed.load(std::memory_order_seq_cst) < target &&
+        back_running.load(std::memory_order_seq_cst)) {
+        Common::Nx2Wait::Sleep(front_wake, seen);
     }
     front_waiting.store(false, std::memory_order_relaxed);
 }
@@ -458,19 +481,31 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
 #ifdef _WIN32
     g_back_thread_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
 #endif
+    // Before the idle hook runs, the back spins 12 us (about the 8192 `yield`s it spun before),
+    // then up to 60 us in all, then sleeps on a futex. std::atomic::wait (libc++) spent its first
+    // 64 us in sched_yield instead.
+    constexpr u64 HookSpinNs = 12'000;
+    constexpr u64 IdleSpinNs = 60'000;
     u64 read_position = 0;
     while (!stop_token.stop_requested()) {
         Nx2Profile::Report("GPU back thread");
         u64 available = published.load(std::memory_order_acquire);
         if (available == read_position) {
             Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
+            const u64 idle_start = Common::Nx2Wait::NowNs();
+            const auto spin_until = [&](u64 until_ns) {
+                for (u32 spins = 1;
+                     available == read_position && !hook_requested.load(std::memory_order_relaxed);
+                     ++spins) {
+                    Pause();
+                    available = published.load(std::memory_order_acquire);
+                    if ((spins & 63) == 0 && Common::Nx2Wait::NowNs() - idle_start >= until_ns) {
+                        break;
+                    }
+                }
+            };
             // The front usually sends more within microseconds: spin briefly before sleeping.
-            for (u32 spins = 0; spins < 8192 && available == read_position &&
-                                !hook_requested.load(std::memory_order_relaxed);
-                 ++spins) {
-                Pause();
-                available = published.load(std::memory_order_acquire);
-            }
+            spin_until(HookSpinNs);
             if (available == read_position) {
                 hook_requested.store(false, std::memory_order_seq_cst);
                 // The front may already see everything consumed: Drain() waits for back_quiet
@@ -483,6 +518,12 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 }
                 available = published.load(std::memory_order_acquire);
             }
+            if (available == read_position && !stop_token.stop_requested()) {
+                spin_until(IdleSpinNs);
+                if (available != read_position || hook_requested.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+            }
             if (available == read_position) {
                 // Publish bumps `wake` when it sees back_waiting: read it before the last look
                 // at `published`, so a publish in between ends the wait at once.
@@ -492,7 +533,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 // A request made after the hook ran (RequestIdleHook) runs it before sleeping.
                 if (available == read_position && !stop_token.stop_requested() &&
                     !hook_requested.load(std::memory_order_seq_cst)) {
-                    wake.wait(seen, std::memory_order_seq_cst);
+                    Common::Nx2Wait::Sleep(wake, seen);
                 }
                 back_waiting.store(false, std::memory_order_relaxed);
                 continue;
@@ -526,7 +567,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     }
     back_running.store(false, std::memory_order_seq_cst);
     front_wake.fetch_add(1, std::memory_order_seq_cst);
-    front_wake.notify_all();
+    Common::Nx2Wait::WakeAll(front_wake);
 }
 
 } // namespace VideoCommon

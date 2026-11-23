@@ -16,6 +16,7 @@
 
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
+#include "common/nx2_wait.h"
 
 namespace Core {
 class System;
@@ -105,8 +106,11 @@ public:
     /// Any thread: has the back call the idle hook soon, between entries or at once if it sleeps.
     void RequestIdleHook() {
         hook_requested.store(true, std::memory_order_seq_cst);
-        wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        // The back reads hook_requested after it set back_waiting (BackLoop), as for Publish.
+        if (back_waiting.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            Common::Nx2Wait::WakeOne(wake);
+        }
     }
 
     /// Starts the back thread once the split is wanted (EDEN_NX2_SPLIT=1, a Switch 2 title,
@@ -301,14 +305,22 @@ private:
     void SwitchEngine(Tegra::Engines::EngineInterface* engine);
     bool WaitFor(u64 target, DrainSite site);
 
-    /// One step of a front wait for the back to consume `target`.
+    /// One step of a front wait for the back to consume `target`: spins 150 us from the start of
+    /// the wait, then sleeps until the back has consumed `target`.
     void Backoff(u32 spins, u64 target);
     /// After the back stored `consumed`: wakes a front sleeping in Backoff.
     void NotifyFront() {
-        if (front_waiting.load(std::memory_order_seq_cst)) {
-            front_wake.fetch_add(1, std::memory_order_seq_cst);
-            front_wake.notify_one();
+        if (!front_waiting.load(std::memory_order_seq_cst)) {
+            return;
         }
+        // The sleeping front waits for one position: wake it only once that is reached. It
+        // stores front_target, then front_waiting, then reads `consumed` (Backoff).
+        if (consumed.load(std::memory_order_relaxed) <
+            front_target.load(std::memory_order_seq_cst)) {
+            return;
+        }
+        front_wake.fetch_add(1, std::memory_order_seq_cst);
+        Common::Nx2Wait::WakeOne(front_wake);
     }
 
     void BackLoop(std::stop_token stop_token);
@@ -347,6 +359,8 @@ private:
     /// Words between publishes: small right after a drain, while the back has nothing to do.
     size_t publish_every{PublishEvery};
     Tegra::Engines::EngineInterface* front_engine{};
+    u64 backoff_start_ns{}; ///< Backoff: when the current wait began
+    bool backoff_sleep{};   ///< Backoff: its spin time is over
 
     // Back side.
     Tegra::Engines::EngineInterface* back_engine{};
@@ -378,6 +392,8 @@ private:
     /// The front sleeps in Backoff (#161: instead of yielding).
     alignas(128) std::atomic<bool> front_waiting{};
     std::atomic<u32> front_wake{};
+    /// The position a front sleeping in Backoff waits for.
+    std::atomic<u64> front_target{};
     std::jthread back_thread;
 };
 
