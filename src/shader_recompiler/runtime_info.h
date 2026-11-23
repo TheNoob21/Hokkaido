@@ -142,6 +142,10 @@ struct RuntimeInfo {
     u32 mesh_task_offsets_binding{~0U};
     u32 mesh_task_args_binding{~0U};
     u32 mesh_task_payload_stride{}; ///< payload buffer words per task workgroup
+
+    /// Compute pipelines only: closest-base global memory routing may index one storage buffer
+    /// array (see UsesRoutedStorageArray). The pipeline adds the binding when Info says so.
+    bool routed_storage_array{};
 };
 
 } // namespace Shader

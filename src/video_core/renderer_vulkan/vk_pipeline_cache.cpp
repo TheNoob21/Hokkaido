@@ -2450,7 +2450,27 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
                     max_shared_memory / 1024);
         program.shared_memory_size = max_shared_memory;
     }
-    std::vector<u32> code{EmitSPIRV(profile, program)};
+    // Closest-base global memory routing indexes one array of the storage buffers instead of
+    // branching to each one at every access: drivers inline each branch at every call site, and
+    // Turnip spent seconds and hundreds of MiB on such shaders (low-memory kills on Android).
+    // Compute only: ComputePipeline adds the array binding when program.info says the shader
+    // has it. The array binds every storage buffer a second time: stay within the limits even
+    // at the most storage buffers a program can have. Turnip only for now.
+    constexpr u32 max_routed = 2 * static_cast<u32>(Shader::Info::MAX_SSBOS);
+    const bool ssbo_array_routing = device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP &&
+                                    device.IsStorageBufferArrayNonUniformIndexingSupported() &&
+                                    device.GetMaxPerStageDescriptorStorageBuffers() >= max_routed &&
+                                    device.GetMaxDescriptorSetStorageBuffers() >= max_routed &&
+                                    device.GetMaxPerStageResources() >= 2 * max_routed;
+    static std::atomic<bool> routing_logged{};
+    if (!routing_logged.exchange(true, std::memory_order_relaxed)) {
+        LOG_INFO(Render_Vulkan, "Closest-base global memory routing in compute: {}",
+                 ssbo_array_routing ? "storage buffer array" : "branches");
+    }
+    Shader::RuntimeInfo runtime_info{};
+    runtime_info.routed_storage_array = ssbo_array_routing;
+    Shader::Backend::Bindings bindings;
+    std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, bindings)};
     device.SaveShader(code);
     vk::ShaderModule spv_module{BuildShader(device, code)};
 

@@ -115,8 +115,9 @@ struct UniformDefinitions {
 };
 
 struct StorageTypeDefinition {
-    Id array{};
-    Id element{};
+    Id array{};   ///< Pointer to the block
+    Id element{}; ///< Pointer to one element of the block's runtime array
+    Id block{};   ///< The Block-decorated struct itself
 };
 
 struct StorageTypeDefinitions {
@@ -367,6 +368,10 @@ public:
     };
     std::array<Id, static_cast<size_t>(GlobalAtomic::Count)> global_atomic_funcs{};
     Id atomic_cas_global_func_u32{};
+    /// Closest-base routing through one array of the U32 storage buffer blocks
+    /// (Info::uses_routed_storage_array), indexed non-uniformly.
+    Id routed_ssbo_array{};
+    bool uses_nonuniform_storage_buffer{};
 
     bool need_input_position_indirect{};
     Id input_position{};
@@ -476,6 +481,7 @@ private:
     void DefineImageBuffers(const Info& info, u32& binding);
     void DefineTextures(const Info& info, u32& binding, u32& scaling_index);
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
+    void DefineRoutedStorageArray(Info& info, u32& binding);
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
     void DefineGlobalMemoryFunctions(const IR::Program& program);

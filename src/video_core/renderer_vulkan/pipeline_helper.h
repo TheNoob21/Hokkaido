@@ -11,6 +11,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "common/assert.h"
 #include "common/common_types.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/shader_info.h"
@@ -76,6 +77,9 @@ struct DescriptorBufferBinding {
     u32 count;
     VkDeviceSize offset;
     VkDeviceSize stride;
+    /// First payload entry of the binding. Bindings read the payload in order, except the routed
+    /// storage buffer array, which reads the storage buffers' entries again.
+    u32 payload_index;
 };
 
 struct DescriptorBufferLayout {
@@ -92,7 +96,7 @@ inline void WriteDescriptorBuffer(const Device& device, const DescriptorBufferLa
     const vk::Device& dev = device.GetLogical();
     for (const DescriptorBufferBinding& binding : layout.bindings) {
         for (u32 index = 0; index < binding.count; ++index) {
-            const DescriptorUpdateEntry& entry = *(payload++);
+            const DescriptorUpdateEntry& entry = payload[binding.payload_index + index];
             const VkDescriptorAddressInfoEXT address_info{
                 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
                 .pNext = nullptr,
@@ -173,12 +177,17 @@ public:
         const vk::Device& dev = device->GetLogical();
         result.size = dev.GetDescriptorSetLayoutSizeEXT(layout);
         result.bindings.reserve(bindings.size());
-        for (const VkDescriptorSetLayoutBinding& entry : bindings) {
+        // Every binding was pushed with its template entry, at the same index.
+        ASSERT(entries.size() == bindings.size());
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            const VkDescriptorSetLayoutBinding& entry = bindings[i];
             result.bindings.push_back(DescriptorBufferBinding{
                 .type = entry.descriptorType,
                 .count = entry.descriptorCount,
                 .offset = dev.GetDescriptorSetLayoutBindingOffsetEXT(layout, entry.binding),
                 .stride = DescriptorSizeForType(*device, entry.descriptorType),
+                .payload_index =
+                    static_cast<u32>(entries[i].offset / sizeof(DescriptorUpdateEntry)),
             });
         }
         return result;
@@ -303,11 +312,38 @@ public:
         uses_mesh |= (stage & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) != 0;
 
         Add(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, stage, info.constant_buffer_descriptors);
+        storage_buffer_offset = offset;
         Add(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stage, info.storage_buffers_descriptors);
         Add(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, stage, info.texture_buffer_descriptors);
         Add(VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, stage, info.image_buffer_descriptors);
         Add(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, stage, info.texture_descriptors);
         Add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, stage, info.image_descriptors);
+    }
+
+    /// Closest-base global memory routing (Info::uses_routed_storage_array, compute only): an
+    /// array over the storage buffers the last Add added, at the binding the shader declares
+    /// (after all the others). Its template entry reads their payload entries again, so the
+    /// descriptor queue pushes nothing more for it.
+    void AddRoutedStorageArray(const Shader::Info& info, VkShaderStageFlags stage) {
+        const u32 count = static_cast<u32>(info.storage_buffers_descriptors.size());
+        const u32 array_binding = info.routed_storage_array_binding;
+        bindings.push_back({
+            .binding = array_binding,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = count,
+            .stageFlags = stage,
+            .pImmutableSamplers = nullptr,
+        });
+        entries.push_back({
+            .dstBinding = array_binding,
+            .dstArrayElement = 0,
+            .descriptorCount = count,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .offset = storage_buffer_offset,
+            .stride = sizeof(DescriptorUpdateEntry),
+        });
+        binding = (std::max)(binding, array_binding + 1);
+        num_descriptors += count;
     }
 
 private:
@@ -345,6 +381,7 @@ private:
     u32 binding{};
     u32 num_descriptors{};
     size_t offset{};
+    size_t storage_buffer_offset{}; ///< Payload offset of the last Add's first storage buffer
 };
 
 class RescalingPushConstant {
