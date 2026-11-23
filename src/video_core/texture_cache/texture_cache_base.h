@@ -745,6 +745,8 @@ private:
     /// MemAvailable was at least 1.5 GiB (or unknown) at the last check, every 30 frames: the
     /// age floor applies.
     bool gc_floor_memory_ok = true;
+    /// The age floor stays off until this frame after an image failed to allocate.
+    u64 gc_floor_off_until = 0;
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};

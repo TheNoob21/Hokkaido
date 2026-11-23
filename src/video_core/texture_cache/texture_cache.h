@@ -155,10 +155,14 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
     u64 ticks_to_destroy = 0;
     size_t num_iterations = 0;
     // Frames back to the newest one that ended at least GcMinAge ago. Images used since are kept
-    // (Configure), but not after an image failed to allocate or while MemAvailable is under
-    // 1.5 GiB. Never more than frame_tick, so the cutoff cannot wrap.
+    // (Configure), but not for 600 frames after an image failed to allocate or while MemAvailable
+    // is under 1.5 GiB. Never more than frame_tick, so the cutoff cannot wrap.
+    if (out_of_memory) {
+        // Off for the next 600 frames too, not just this pass: the collector runs from TickFrame.
+        gc_floor_off_until = frame_tick + 600;
+    }
     u64 floor_ticks = 0;
-    if (!out_of_memory && gc_floor_memory_ok) {
+    if (frame_tick >= gc_floor_off_until && gc_floor_memory_ok) {
         const auto now = std::chrono::steady_clock::now();
         const u64 ring = gc_frame_end_times.size();
         while (floor_ticks + 1 < ring && floor_ticks < frame_tick &&
