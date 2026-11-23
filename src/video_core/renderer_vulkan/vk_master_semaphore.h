@@ -74,6 +74,9 @@ private:
 
     void WaitThread(std::stop_token token);
 
+    /// Wait for a tick without timeline semaphores (the wait thread's fences).
+    void WaitFenceTick(u64 tick);
+
     vk::Fence GetFreeFence();
 
 private:
@@ -81,6 +84,8 @@ private:
     vk::Semaphore semaphore;          ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
+    std::atomic<u64> wanted_tick{~u64{0}}; ///< Lowest tick a WaitFenceTick sleeps for.
+    std::atomic<u32> tick_word{};          ///< Futex word, bumped when wanted_tick is reached.
     std::mutex wait_mutex;
     std::mutex free_mutex;
     std::condition_variable_any wait_cv;

@@ -8,6 +8,7 @@
 #include <thread>
 
 #include <ranges>
+#include "common/nx2_wait.h"
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -88,12 +89,7 @@ void MasterSemaphore::Wait(u64 tick) {
         if (gpu_tick.load(std::memory_order_acquire) >= tick) {
             return;
         }
-
-        u64 last_tick = gpu_tick.load(std::memory_order_relaxed);
-        while (gpu_tick.load(std::memory_order_acquire) < tick) {
-            gpu_tick.wait(last_tick, std::memory_order_acquire);
-            last_tick = gpu_tick.load(std::memory_order_relaxed);
-        }
+        WaitFenceTick(tick);
         return;
     }
 
@@ -129,6 +125,36 @@ void MasterSemaphore::Wait(u64 tick) {
     }
 
     Refresh();
+}
+
+void MasterSemaphore::WaitFenceTick(u64 tick) {
+    // The wait thread finishes the submissions one by one (about 36 a frame in Ocarina of Time).
+    // With gpu_tick.wait each of them woke every waiter, and libc++ then called sched_yield for
+    // 64 us (62 % of the fencing thread). A waiter now spins 20 us, then sleeps until the wait
+    // thread reaches the lowest tick anyone sleeps for.
+    constexpr u64 SpinNs = 20'000;
+    const u64 start = Common::Nx2Wait::NowNs();
+    for (u32 spins = 1; gpu_tick.load(std::memory_order_acquire) < tick; ++spins) {
+        Common::Nx2Wait::Relax();
+        if ((spins & 63) == 0 && Common::Nx2Wait::NowNs() - start >= SpinNs) {
+            break;
+        }
+    }
+    // The waiter stores wanted_tick before it reads gpu_tick again; the wait thread stores
+    // gpu_tick before it reads wanted_tick (all seq_cst), so one of them sees the other. The wake
+    // resets wanted_tick after `seen` was read, and every sleeper registers again.
+    while (gpu_tick.load(std::memory_order_seq_cst) < tick) {
+        const u32 seen = tick_word.load(std::memory_order_seq_cst);
+        u64 wanted = wanted_tick.load(std::memory_order_seq_cst);
+        while (tick < wanted &&
+               !wanted_tick.compare_exchange_weak(wanted, tick, std::memory_order_seq_cst,
+                                                  std::memory_order_seq_cst)) {
+        }
+        if (gpu_tick.load(std::memory_order_seq_cst) >= tick) {
+            break;
+        }
+        Common::Nx2Wait::Sleep(tick_word, seen);
+    }
 }
 
 VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
@@ -372,9 +398,14 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
         {
             std::scoped_lock lock{free_mutex};
             free_queue.push_front(std::move(fence));
-            gpu_tick.store(host_tick, std::memory_order_release);
+            gpu_tick.store(host_tick, std::memory_order_seq_cst);
         }
-        gpu_tick.notify_one();
+        // Sleepers in WaitFenceTick.
+        if (host_tick >= wanted_tick.load(std::memory_order_seq_cst)) {
+            wanted_tick.store(~u64{0}, std::memory_order_seq_cst);
+            tick_word.fetch_add(1, std::memory_order_seq_cst);
+            Common::Nx2Wait::WakeAll(tick_word);
+        }
     }
 }
 
