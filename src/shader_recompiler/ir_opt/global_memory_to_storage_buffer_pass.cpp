@@ -105,6 +105,10 @@ struct StorageInfo {
     StorageBufferSet unbounded_writes;
     /// A store or atomic stayed global without a buffer: it may land in any written buffer
     bool untracked_writes{};
+    /// A pointer loaded from memory was bound directly (not routed)
+    bool direct_loaded_bound{};
+    /// A native access stayed global without being routed
+    bool native_unbound{};
 };
 
 /// Returns true when the instruction is a global memory instruction
@@ -1276,7 +1280,12 @@ small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_ad
                     }
                 }
                 candidates.push_back(pointer);
-                dynamic = true;
+                // A pointer loaded from a constant slot of the table is one buffer, bound directly
+                // when it is the only candidate (CollectStorageBuffers). Only table entries (a phi
+                // or select of holders, a dynamically indexed holder array) need run-time routing.
+                if (table) {
+                    dynamic = true;
+                }
             };
             small_vector<std::pair<const IR::Inst*, bool>, 4> holders{{holder_root, false}};
             std::unordered_set<const IR::Inst*> holder_visited{holder_root};
@@ -1347,6 +1356,75 @@ small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_ad
     return candidates;
 }
 
+/// Whether the low address merges, through a phi or select on the path the candidate search
+/// follows, a value derived from a pointer loaded from memory with a value that is not (a pointer
+/// the search cannot trace, or a null pointer). Rebasing such an access on the loaded buffer
+/// would move the other input's accesses into it, so it stays routed at run time.
+bool MergesUntracedAddress(const IR::Value& low_addr) {
+    std::unordered_map<const IR::Inst*, bool> memo;
+    bool mixed{};
+    const auto contains = [&](auto&& self, const IR::Value& value) -> bool {
+        if (value.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* const inst{value.InstRecursive()};
+        if (const auto it{memo.find(inst)}; it != memo.end()) {
+            return it->second;
+        }
+        // A cycle reaches the phi again through its own update: derived from it
+        memo.emplace(inst, true);
+        bool result{};
+        const auto merge = [&](std::initializer_list<IR::Value> arms) {
+            bool any{};
+            bool all{true};
+            for (const IR::Value& arm : arms) {
+                const bool has{self(self, arm)};
+                any |= has;
+                all &= has;
+            }
+            mixed |= any && !all;
+            return any;
+        };
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::LoadGlobal64:
+            result = true;
+            break;
+        case IR::Opcode::IAdd32:
+            result = self(self, inst->Arg(0));
+            result = self(self, inst->Arg(1)) || result;
+            break;
+        case IR::Opcode::Phi: {
+            bool any{};
+            bool all{true};
+            for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+                const bool has{self(self, inst->Arg(arg))};
+                any |= has;
+                all &= has;
+            }
+            mixed |= any && !all;
+            result = any;
+            break;
+        }
+        case IR::Opcode::SelectU32:
+            result = merge({inst->Arg(1), inst->Arg(2)});
+            break;
+        case IR::Opcode::ShuffleIndex:
+            result = self(self, inst->Arg(0));
+            break;
+        case IR::Opcode::CompositeExtractU32x2:
+            result =
+                inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0 && self(self, inst->Arg(0));
+            break;
+        default:
+            break;
+        }
+        memo[inst] = result;
+        return result;
+    };
+    contains(contains, low_addr);
+    return mixed;
+}
+
 /// Collects the storage buffer used by a global memory instruction and the instruction itself.
 /// Returns false when the access stays global without a buffer.
 bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, Environment& env,
@@ -1395,11 +1473,25 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         const auto& candidates{it->second};
         const bool has_loaded_pointer{std::ranges::any_of(
             candidates, [](const StorageBufferAddr& c) { return c.indirect != ~0U; })};
+        // One pointer loaded from a constant slot of a table: in graphics stages it is bound
+        // directly when the pointer was mapped when the program was built; otherwise it is routed
+        // at run time, as compute always is (binding compute's loaded pointers directly made
+        // Ocarina of Time's foliage pop in).
+        bool route_loaded{};
+        if (candidates.size() == 1 && candidates.front().indirect != ~0U) {
+            route_loaded = true;
+            if (env.ShaderStage() != Stage::Compute) {
+                const StorageBufferAddr& loaded{candidates.front()};
+                const bool mapped{env.IsCbufIndirectStorageBufferPointer(
+                    loaded.index, loaded.offset, loaded.indirect)};
+                route_loaded = !mapped || MergesUntracedAddress(low_addr);
+            }
+        }
         if (paired_found &&
             (!has_loaded_pointer || !info.bind_competing_loaded || !IsRuntimeRoutable(inst))) {
             // No pointer loaded from memory competes with the paired one, or the access cannot
             // stay global: keep the pair.
-        } else if (candidates.size() > 1 || paired_found ||
+        } else if (candidates.size() > 1 || paired_found || route_loaded ||
                    (!candidates.empty() && info.native_dynamic.contains(start))) {
             // Bind every candidate and keep the access global; the backend picks the buffer at
             // run time. Rebasing on one of them drops the other path's accesses.
@@ -1451,6 +1543,19 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
             // aligned slots, so for a pointer at an 8-byte slot it can return a dimension or stride
             // the address arithmetic reads instead, and the access then lands in the wrong buffer.
             storage_buffer = candidates.front();
+            if (storage_buffer->indirect != ~0U) {
+                info.direct_loaded_bound = true;
+                // A pointer loaded from memory: the binding reads it through the table pointer for
+                // every draw and dispatch, and the shader reads its low word through the buffer
+                // bound for the table pointer to rebase the access (StorageOffset).
+                info.set.insert(StorageBufferAddr{.index = storage_buffer->index,
+                                                  .offset = storage_buffer->offset});
+                if (IsGlobalMemoryWrite(inst)) {
+                    // The store extent analysis measures offsets from the constant buffer
+                    // pointer word, not from a loaded base.
+                    info.unbounded_writes.insert(*storage_buffer);
+                }
+            }
         }
     }
     if (native && !storage_buffer) {
@@ -1973,8 +2078,30 @@ private:
     bool guard_failed{};
 };
 
-/// Returns the offset in indices (not bytes) for an equivalent storage instruction
-IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment) {
+/// The aligned base of a buffer whose pointer is loaded from memory, read once at the start of the
+/// program. The buffer's pointer is read from the table at `indirect`. The table pointer's binding
+/// starts at the table pointer aligned down, so the pointer's low word lies past that
+/// misalignment, as the backend's base_address reads it. The buffer binding starts at the loaded
+/// pointer aligned down, read for every draw and dispatch (BindGraphicsStorageBuffer).
+IR::U32 LoadedBase(IR::Block& entry, StorageBufferAddr buffer, u32 alignment, u32 holder_binding) {
+    auto it{entry.begin()};
+    while (it != entry.end() &&
+           (it->GetOpcode() == IR::Opcode::Phi || it->GetOpcode() == IR::Opcode::Prologue)) {
+        ++it;
+    }
+    IR::IREmitter ir{entry, it};
+    const IR::U32 low_cbuf{ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
+    const IR::U32 byte{
+        ir.IAdd(ir.BitwiseAnd(low_cbuf, ir.Imm32(alignment - 1U)), ir.Imm32(buffer.indirect))};
+    const IR::U32 pointer{IR::Value{
+        &*entry.PrependNewInst(it, IR::Opcode::LoadStorage32, {ir.Imm32(holder_binding), byte})}};
+    return ir.BitwiseAnd(pointer, ir.Imm32(~(alignment - 1U)));
+}
+
+/// Returns the offset in indices (not bytes) for an equivalent storage instruction.
+/// `loaded_base` is the aligned base (LoadedBase) of a buffer whose pointer is loaded from memory.
+IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment,
+                      const IR::U32* loaded_base) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     IR::U32 offset;
     if (const std::optional<LowAddrInfo> low_addr{TrackLowAddress(&inst)}) {
@@ -1987,6 +2114,9 @@ IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer
     }
     // Subtract the least significant 32 bits from the guest offset. The result is the storage
     // buffer offset in bytes.
+    if (loaded_base) {
+        return ir.ISub(offset, *loaded_base);
+    }
     IR::U32 low_cbuf{ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
 
     // Align the offset base to match the host alignment requirements
@@ -2123,6 +2253,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                 conditions.current = block;
                 const bool bound{CollectStorageBuffers(*block, inst, info, env, conditions)};
                 info.untracked_writes |= !bound && IsGlobalMemoryWrite(inst);
+                info.native_unbound |= !bound && env.IsNativeProgram();
             }
         }
     };
@@ -2157,6 +2288,12 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         // Binding only some of them would drop the accesses through the others.
         throw NotImplementedException("Binding {} storage buffers to a stage that binds {}",
                                       info.set.size(), max_ssbos);
+    }
+    if (info.direct_loaded_bound && info.native_unbound) {
+        // An access left global used to be routed among the bound buffers whenever a loaded
+        // pointer was (the closest base at or below its address), which can be a directly bound
+        // loaded buffer: keep that routing for it rather than the NVN size-word search.
+        info.native_runtime_bounds = true;
     }
     program.info.native_global_bounds |= info.native_runtime_bounds;
     // Store extents, before the accesses are rebased (the analysis reads the guest addresses).
@@ -2196,14 +2333,34 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                                                                   : StorageWriteExtent{},
         });
     }
+    std::map<StorageBufferAddr, IR::U32> loaded_bases;
     for (const StorageInst& storage_inst : info.to_replace) {
         const StorageBufferAddr storage_buffer{storage_inst.storage_buffer};
         const auto it{info.set.find(storage_inst.storage_buffer)};
         const IR::U32 index{IR::Value{static_cast<u32>(info.set.index_of(it))}};
         IR::Block* const block{storage_inst.block};
         IR::Inst* const inst{storage_inst.inst};
-        const IR::U32 offset{
-            StorageOffset(*block, *inst, storage_buffer, u32(host_info.min_ssbo_alignment))};
+        const u32 alignment{u32(host_info.min_ssbo_alignment)};
+        const IR::U32* loaded_base{};
+        if (storage_buffer.indirect != ~0U) {
+            auto base{loaded_bases.find(storage_buffer)};
+            if (base == loaded_bases.end()) {
+                const auto holder{info.set.find(StorageBufferAddr{
+                    .index = storage_buffer.index, .offset = storage_buffer.offset})};
+                if (holder == info.set.end()) {
+                    throw LogicError(
+                        "Loaded storage buffer pointer without its table pointer binding");
+                }
+                const u32 holder_binding{static_cast<u32>(info.set.index_of(holder))};
+                base = loaded_bases
+                           .emplace(storage_buffer,
+                                    LoadedBase(*program.post_order_blocks.back(), storage_buffer,
+                                               alignment, holder_binding))
+                           .first;
+            }
+            loaded_base = &base->second;
+        }
+        const IR::U32 offset{StorageOffset(*block, *inst, storage_buffer, alignment, loaded_base)};
         Replace(*block, *inst, index, offset);
     }
 }
