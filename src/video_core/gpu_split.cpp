@@ -19,6 +19,7 @@
 
 #include "common/dkb_cpu_trace.h"
 #include "common/logging.h"
+#include "common/nx2_wait.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
@@ -34,16 +35,10 @@ namespace VideoCommon {
 
 namespace {
 
+// `isb` on arm64: the front's pauses in `yield` ended in well under a microsecond and the back's
+// 8192 in about 10 to 15, before each fell into libc++'s sched_yield polling.
 void Pause() {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_pause();
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield");
-#else
-    std::this_thread::yield();
-#endif
+    Common::Nx2Wait::Relax();
 }
 
 [[maybe_unused]] std::atomic<u32> g_back_thread_id{};
