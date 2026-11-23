@@ -1768,6 +1768,14 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
 
 void PipelineCache::TickFrame() {
     ++frame_count;
+    // Play time for eviction (EvictUnusedPipelines): a gap over 1 s between frames (a pause, the
+    // app in the background) counts as 1 s, so coming back does not evict what was in use before.
+    const auto now = std::chrono::steady_clock::now();
+    if (last_tick_time != std::chrono::steady_clock::time_point{}) {
+        play_time += (std::min)(now - last_tick_time,
+                                std::chrono::steady_clock::duration{std::chrono::seconds{1}});
+    }
+    last_tick_time = now;
     native_wait_budget_us =
         static_cast<s64>(Settings::values.native_pipeline_wait_ms.GetValue()) * 1000;
     while (!evicted_pipelines.empty() && scheduler.IsFree(evicted_pipelines.front().first)) {
@@ -1800,11 +1808,22 @@ void PipelineCache::EvictUnusedPipelines() {
     // with every place a session went (title 1: 1,500 on its title screen alone). One unused for
     // this long is destroyed; rebuilding it later requires a full GPU-thread shader translation
     // (~8.5 ms each) plus a driver pipeline cache hit.
+    // Unused for 300 s of play time and 9000 frames: 9000 frames alone are 5 minutes at 30 fps
+    // but only 2.5 at 60, so a faster game rebuilt more pipelines when it went back to a place.
+    // The frame count of each check (600 frames apart) is kept with the play time it was taken
+    // at; the newest check at least EvictAfter old gives the frame a pipeline must be used after.
     constexpr u64 EvictAfterFrames = 9000;
-    if (frame_count <= EvictAfterFrames) {
+    constexpr std::chrono::steady_clock::duration EvictAfter = std::chrono::seconds{300};
+    evict_time_samples.emplace_back(frame_count, play_time);
+    while (evict_time_samples.size() >= 2 &&
+           play_time - evict_time_samples[1].second >= EvictAfter) {
+        evict_time_samples.pop_front();
+    }
+    if (frame_count <= EvictAfterFrames ||
+        play_time - evict_time_samples.front().second < EvictAfter) {
         return;
     }
-    const u64 cutoff = frame_count - EvictAfterFrames;
+    const u64 cutoff = (std::min)(evict_time_samples.front().first, frame_count - EvictAfterFrames);
     const u64 tick = scheduler.CurrentTick();
     // ~0.9 GB of driver memory at ~0.45 MB each.
     constexpr size_t MaxUnusedPrebuiltPipelines = 2000;
@@ -1842,8 +1861,9 @@ void PipelineCache::EvictUnusedPipelines() {
             pipeline->ClearTransitions();
         }
     }
-    LOG_INFO(Render_Vulkan, "Evicted {} graphics pipelines unused for {} frames, {} left", evicted,
-             EvictAfterFrames, graphics_cache.size());
+    LOG_INFO(Render_Vulkan,
+             "Evicted {} graphics pipelines unused for 300 s of play and {} frames, {} left",
+             evicted, EvictAfterFrames, graphics_cache.size());
 }
 
 /// Returns `pipeline` when it is built or the current draw must wait for it, and nullptr when the

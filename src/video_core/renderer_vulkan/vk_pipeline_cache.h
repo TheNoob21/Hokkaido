@@ -232,6 +232,11 @@ private:
     s64 native_wait_used_us{}; ///< Budget spent since the last 10 s log line.
     std::deque<std::pair<u64, std::unique_ptr<GraphicsPipeline>>> evicted_pipelines; ///< (tick, pipeline)
     std::unordered_set<u64> used_and_evicted; ///< Key hashes of pipelines used this session, evicted since
+    /// Eviction by play time: the previous TickFrame, the play time so far (gaps between frames
+    /// capped at 1 s) and (frame count, play time) at each eviction check.
+    std::chrono::steady_clock::time_point last_tick_time{};
+    std::chrono::steady_clock::duration play_time{};
+    std::deque<std::pair<u64, std::chrono::steady_clock::duration>> evict_time_samples;
 
     ::Common::unordered_map<ComputePipelineCacheKey, ComputePipelineCacheEntry> compute_cache;
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
