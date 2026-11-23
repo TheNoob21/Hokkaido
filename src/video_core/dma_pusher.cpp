@@ -1063,8 +1063,12 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
             }
             if (where == GpuWrittenList::Pending) {
                 // The copy is still on the GPU: the channel waits for it without blocking the
-                // others (Step parses this entry again once IsGpuTickDone).
+                // others (Step parses this entry again once IsGpuTickDone). The owner of the
+                // scheduler makes sure the copy's tick is submitted, in order after everything
+                // sent so far, and submits what it recorded since: the GPU then runs on into that
+                // work instead of idling until the channel resumes.
                 pending_list_tick = tick;
+                rasterizer->OnFrontListWait(tick);
                 *pending = true;
                 return false;
             }

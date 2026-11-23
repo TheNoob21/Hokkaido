@@ -148,6 +148,12 @@ public:
         return true;
     }
 
+    /// The GPU thread (the split's front) waits for the host GPU's copy of a command list that
+    /// completes at `tick`, suspended or blocked: has the thread that owns the scheduler submit
+    /// `tick` if it is not yet, and what was recorded since, in order after what the front sent
+    /// before, so the host GPU does not idle while the front waits.
+    virtual void OnFrontListWait([[maybe_unused]] u64 tick) {}
+
     /// Switch 2: the front flushed this command list page with the split drained.
     virtual void NoteGpuWrittenCommandListSynced([[maybe_unused]] DAddr page) {}
 

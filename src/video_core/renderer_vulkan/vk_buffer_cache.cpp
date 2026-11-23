@@ -497,6 +497,16 @@ void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
             return;
         }
     }
+    // The front blocks until the copy is done: have the back submit what it recorded after it
+    // (in order, after everything sent so far), so the GPU runs on into that work meanwhile
+    // instead of idling until the front parses this list. A submission changes the command
+    // buffer, which ends fast draw reuse by itself.
+    if (auto& split = VideoCommon::GpuSplit::Get();
+        split.Active() && VideoCommon::GpuSplit::OnGpuThread()) {
+        split.Defer([scheduler_ptr = &scheduler, tick] { scheduler_ptr->OnFrontListWait(tick); },
+                    VideoCommon::GpuSplit::FastDrawNeutral);
+        split.Publish();
+    }
     VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::ListGpuWait};
     master.Wait(tick);
 }

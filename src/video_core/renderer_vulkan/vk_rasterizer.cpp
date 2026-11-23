@@ -471,9 +471,9 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         [this](const std::function<void(DAddr, size_t)>& callback) {
             gpu.ForEachPendingCpuWrite(callback);
         });
+    // Deferred submissions, and work recorded while the host GPU ran out (Scheduler::OnBackIdle).
     VideoCommon::GpuSplit::Get().SetIdleHook(
-        [](void* argument) { static_cast<Scheduler*>(argument)->FlushDeferred(); },
-        &scheduler);
+        [](void* argument) { static_cast<Scheduler*>(argument)->OnBackIdle(); }, &scheduler);
 }
 
 RasterizerVulkan::~RasterizerVulkan() {
@@ -2662,6 +2662,17 @@ bool RasterizerVulkan::IsGpuTickDone(u64 tick) {
     return scheduler.IsFree(tick);
 }
 
+void RasterizerVulkan::OnFrontListWait(u64 tick) {
+    // A submission changes the command buffer, which ends fast draw reuse by itself.
+    if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
+        split.Defer([scheduler_ptr = &scheduler, tick] { scheduler_ptr->OnFrontListWait(tick); },
+                    VideoCommon::GpuSplit::FastDrawNeutral);
+        split.Publish();
+    } else {
+        scheduler.OnFrontListWait(tick);
+    }
+}
+
 void RasterizerVulkan::NoteGpuWrittenCommandListSynced(DAddr page) {
     buffer_cache.Nx2NoteListSynced(page);
 }
@@ -3960,6 +3971,8 @@ void RasterizerVulkan::FlushWork() {
     if (native && !android) {
         pending_native_work = true;
     }
+    // Submits early when the host GPU ran out of work.
+    scheduler.NoteWork();
 }
 
 AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_cache_,

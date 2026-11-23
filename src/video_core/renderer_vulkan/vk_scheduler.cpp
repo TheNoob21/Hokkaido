@@ -52,6 +52,11 @@ std::mutex g_profile_end_mutex;
 std::map<std::string, u64> g_profile_ends;
 /// Finishes by caller: count and nanoseconds waited.
 std::map<std::string, std::pair<u64, u64>> g_profile_finish_sites;
+/// Starvation-aware submission (Scheduler::NoteWork): work recorded since the last submission
+/// that is this old, or this many draws, clears and dispatches long, is submitted at once when the
+/// host GPU has finished everything submitted.
+constexpr std::chrono::microseconds StarveFlushAge{200};
+constexpr u32 StarveFlushCommands = 32;
 
 std::string ProfileSite(const char* file, u32 line) {
     std::string_view name{file};
@@ -243,6 +248,77 @@ bool Scheduler::DeferFlush() {
 
 void Scheduler::FlushDeferred() {
     if (flush_pending) {
+        Flush();
+    }
+}
+
+bool Scheduler::HostGpuIdle() {
+    const u64 last_submitted = master_semaphore->CurrentTick() - 1;
+    if (master_semaphore->IsFree(last_submitted)) {
+        return true;
+    }
+    master_semaphore->Refresh();
+    return master_semaphore->IsFree(last_submitted);
+}
+
+void Scheduler::NoteWork() {
+    if (work_since_flush++ == 0) {
+        first_work = std::chrono::steady_clock::now();
+        return;
+    }
+    // Every fourth: a clock read per draw is cheap, a GPU tick read (an ioctl) is not.
+    if ((work_since_flush & 3) != 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const bool enough =
+        work_since_flush >= StarveFlushCommands || now - first_work >= StarveFlushAge;
+    // At most one GPU tick read per window while the GPU stays busy.
+    if (!enough || now - last_starve_check < StarveFlushAge) {
+        return;
+    }
+    last_starve_check = now;
+    if (!HostGpuIdle()) {
+        return;
+    }
+    Flush();
+    // The draw, clear or dispatch being prepared is recorded after this submission.
+    work_since_flush = 1;
+    first_work = now;
+}
+
+void Scheduler::OnBackIdle() {
+    if (flush_pending) {
+        FlushDeferred();
+        return;
+    }
+    // Nothing more comes until the front sends it: a few draws, or the age threshold, are
+    // enough here. At most one GPU tick read and submission per window: the back idles often
+    // when the front publishes small batches, and a submit per idle would bring back the submit
+    // storm DeferFlush batches away.
+    if (work_since_flush == 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if ((work_since_flush < 4 && now - first_work < StarveFlushAge) ||
+        now - last_starve_check < StarveFlushAge) {
+        return;
+    }
+    last_starve_check = now;
+    if (!HostGpuIdle()) {
+        return;
+    }
+    Flush();
+}
+
+void Scheduler::OnFrontListWait(u64 tick) {
+    if (!IsSubmitted(tick)) {
+        // Copies are submitted right after their writer: only reached if that changes. Without
+        // it the waiting channel would wait for the next submission.
+        Flush();
+        return;
+    }
+    if (work_since_flush != 0) {
         Flush();
     }
 }
@@ -956,6 +1032,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     }
     EndPendingOperations();
     InvalidateState();
+    work_since_flush = 0;
 
     const u64 signal_value = master_semaphore->NextTick();
     RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,

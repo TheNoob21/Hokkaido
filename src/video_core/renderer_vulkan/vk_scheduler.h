@@ -71,6 +71,20 @@ public:
     bool DeferFlush();
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
+
+    /// Starvation-aware submission. The owner thread at every draw, clear and dispatch
+    /// (RasterizerVulkan::FlushWork): counts the work recorded since the last submission, and
+    /// once it is 200 us old or 32 commands long, submits it at once when the host GPU has
+    /// finished everything submitted (it idles otherwise until the next flush site).
+    void NoteWork();
+    /// The split's back before it sleeps (its idle hook): FlushDeferred, then submits what is
+    /// recorded when the host GPU has nothing left to run.
+    void OnBackIdle();
+    /// The owner thread, in order after what the front sent before it waited for the GPU's copy
+    /// of a command list (`tick`): submits that tick if it is not yet, and what was recorded
+    /// since, so the host GPU runs on into that work instead of idling until the front goes on.
+    void OnFrontListWait(u64 tick);
+
     /// Threads other than the split's back: waits until tick is submitted, asking the back to
     /// submit deferred work (logged every 2 s while it waits). False only when the back thread
     /// is not running, so nothing will submit it: the caller then submits it itself.
@@ -346,6 +360,13 @@ public:
 private:
     std::chrono::steady_clock::time_point last_flush{};
     bool flush_pending{};
+    /// Starvation-aware submission (NoteWork): draws, clears and dispatches recorded since the
+    /// last submission, when the first of them came, and the last host GPU tick read.
+    u32 work_since_flush{};
+    std::chrono::steady_clock::time_point first_work{};
+    std::chrono::steady_clock::time_point last_starve_check{};
+    /// Whether the host GPU finished everything submitted (reads its tick when not known yet).
+    bool HostGpuIdle();
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
 
