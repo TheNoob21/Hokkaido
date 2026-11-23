@@ -771,8 +771,13 @@ private:
             return static_cast<size_t>(hash ^ (hash >> 29));
         }
     };
-    [[nodiscard]] static EvictedImageKey MakeEvictedImageKey(const ImageBase& image,
-                                                             size_t address_space);
+    /// Of a registered image.
+    [[nodiscard]] static EvictedImageKey MakeEvictedImageKey(const ImageBase& image);
+    /// What a kept image counts for against the cap: what DeleteImage counts it frees.
+    [[nodiscard]] u64 ReturningImageBytes(const Image& image);
+    /// Measures the kept images again, drops unmapped and unused ones, then the least recently
+    /// used while over the cap.
+    void TrimReturningImages();
     /// Notes an image the collector evicts with a download.
     void RememberEvictedImage(const ImageBase& image);
     /// Keeps a new image that the collector evicted with a download a short while ago.
@@ -794,7 +799,11 @@ private:
     u64 tc_returning_over_cap{}; ///< Not kept: the cap was reached
     u64 tc_returning_pressure{}; ///< Not kept: memory pressure
     u64 tc_returning_released{}; ///< Kept images let go for memory pressure
+    u64 tc_returning_trimmed{};  ///< Kept images let go when re-measured over the cap
     u64 tc_returning_peak_bytes{};
+    /// No returning image is kept until this frame, after a failed allocation or an allocator
+    /// pressure event.
+    u64 returning_off_until{};
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};

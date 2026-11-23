@@ -52,7 +52,8 @@ public:
         Attach(item);
     }
 
-    /// The tick the item was last inserted or touched at.
+    /// The tick the item was last inserted or touched at. id must come from Insert and not have
+    /// been freed since.
     [[nodiscard]] TickType GetTick(size_t id) const {
         return item_pool[id].tick;
     }

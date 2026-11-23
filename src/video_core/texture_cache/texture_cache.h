@@ -70,10 +70,18 @@ TextureCache<P>::TextureCache(Runtime& runtime_, Tegra::MaxwellDeviceMemoryManag
     : runtime{runtime_}, device_memory{device_memory_} {
     debug_stats = std::getenv("EDEN_NX2_TC_LOG") != nullptr &&
                   Common::Log::IsLevelEnabled(Common::Log::Class::HW_GPU, Common::Log::Level::Debug);
-    // EDEN_NX2_TC_RETURN_MIB=<MiB>: the cap on kept returning images (KeepIfReturning); 0 is off.
-    const char* const return_mib = std::getenv("EDEN_NX2_TC_RETURN_MIB");
-    returning_bytes_cap = (return_mib != nullptr ? std::strtoull(return_mib, nullptr, 10) : 64ULL)
-                          << 20;
+    // EDEN_NX2_TC_RETURN_MIB=<MiB>: the cap on kept returning images (KeepIfReturning), at most
+    // 4096; 0 is off. Anything but a number keeps the default of 64.
+    u64 return_mib = 64;
+    if (const char* const value = std::getenv("EDEN_NX2_TC_RETURN_MIB");
+        value != nullptr && *value >= '0' && *value <= '9') {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(value, &end, 10);
+        if (*end == '\0') {
+            return_mib = (std::min)(static_cast<u64>(parsed), u64{4096});
+        }
+    }
+    returning_bytes_cap = return_mib << 20;
 
     // Configure null sampler
     TSCEntry sampler_descriptor{};
@@ -167,6 +175,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
         // Off for the next 600 frames too, not just this pass: the collector runs from TickFrame.
         // Kept returning images go too, and no new ones are kept meanwhile.
         gc_floor_off_until = frame_tick + 600;
+        returning_off_until = frame_tick + 600;
         ReleaseReturningImages();
     }
     u64 floor_ticks = 0;
@@ -396,7 +405,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
 
 template <class P>
 typename TextureCache<P>::EvictedImageKey TextureCache<P>::MakeEvictedImageKey(
-    const ImageBase& image, size_t address_space) {
+    const ImageBase& image) {
     const ImageInfo& info = image.info;
     const u64 shape = (u64{static_cast<u32>(info.format)} << 56) |
                       (u64{static_cast<u32>(info.type) & 0xF} << 52) |
@@ -407,8 +416,14 @@ typename TextureCache<P>::EvictedImageKey TextureCache<P>::MakeEvictedImageKey(
         .gpu_addr = image.gpu_addr,
         .shape = shape,
         .guest_size_bytes = image.guest_size_bytes,
-        .address_space = address_space,
+        .address_space = image.address_space,
     };
+}
+
+template <class P>
+u64 TextureCache<P>::ReturningImageBytes(const Image& image) {
+    // As DeleteImage counts what an image frees.
+    return (image.HasScaled() ? GetScaledImageSizeBytes(image) : 0) + ImageMemoryBytes(image);
 }
 
 // Some games render a fixed set of small targets in turn (Ocarina of Time: ~3 a frame, ~0.23 MiB
@@ -425,7 +440,7 @@ void TextureCache<P>::RememberEvictedImage(const ImageBase& image) {
     if (returning_bytes_cap == 0) {
         return;
     }
-    const EvictedImageKey key = MakeEvictedImageKey(image, image.address_space);
+    const EvictedImageKey key = MakeEvictedImageKey(image);
     evicted_images.insert_or_assign(key, frame_tick);
     evicted_order.emplace_back(key, frame_tick);
     if (evicted_order.size() > MaxEvictedImages) {
@@ -443,7 +458,7 @@ void TextureCache<P>::KeepIfReturning(ImageId image_id, const Image& image) {
     if (evicted_images.empty()) {
         return;
     }
-    const auto it = evicted_images.find(MakeEvictedImageKey(image, current_address_space));
+    const auto it = evicted_images.find(MakeEvictedImageKey(image));
     if (it == evicted_images.end()) {
         return;
     }
@@ -453,17 +468,19 @@ void TextureCache<P>::KeepIfReturning(ImageId image_id, const Image& image) {
         return;
     }
     ++tc_returned;
-    if (frame_tick < gc_floor_off_until || gc_memory_critical) {
+    if (frame_tick < returning_off_until || gc_memory_critical) {
         ++tc_returning_pressure;
         return;
     }
-    const u64 bytes = ImageMemoryBytes(image);
+    const u64 bytes = ReturningImageBytes(image);
     if (returning_bytes + bytes > returning_bytes_cap ||
         returning_images.size() >= MaxReturningImages) {
         ++tc_returning_over_cap;
         return;
     }
-    returning_images.insert_or_assign(image_id, bytes);
+    if (!returning_images.try_emplace(image_id, bytes).second) {
+        return;
+    }
     returning_bytes += bytes;
     tc_returning_peak_bytes = (std::max)(tc_returning_peak_bytes, returning_bytes);
     ++tc_returning_kept;
@@ -471,8 +488,49 @@ void TextureCache<P>::KeepIfReturning(ImageId image_id, const Image& image) {
 
 template <class P>
 bool TextureCache<P>::IsKeptReturningImage(ImageId image_id, const ImageBase& image) const {
+    // An unmapped (Remapped) image no longer describes guest memory: not kept.
     return !returning_images.empty() && returning_images.contains(image_id) &&
+           False(image.flags & ImageFlagBits::Remapped) &&
            frame_tick - lru_cache.GetTick(image.lru_index) < ReturningImageAge;
+}
+
+template <class P>
+void TextureCache<P>::TrimReturningImages() {
+    // Sizes change after an image is kept (rescaling): measure them again. Unmapped images and
+    // those unused for ReturningImageAge frames (collected anyway) leave the set.
+    returning_bytes = 0;
+    for (auto it = returning_images.begin(); it != returning_images.end();) {
+        const Image& image = slot_images[it->first];
+        if (False(image.flags & ImageFlagBits::Registered) ||
+            True(image.flags & ImageFlagBits::Remapped) ||
+            frame_tick - lru_cache.GetTick(image.lru_index) >= ReturningImageAge) {
+            it = returning_images.erase(it);
+            continue;
+        }
+        it->second = ReturningImageBytes(image);
+        returning_bytes += it->second;
+        ++it;
+    }
+    tc_returning_peak_bytes = (std::max)(tc_returning_peak_bytes, returning_bytes);
+    if (returning_bytes <= returning_bytes_cap) {
+        return;
+    }
+    // Over the cap: the least recently used go first.
+    std::vector<std::pair<u64, ImageId>> by_use;
+    by_use.reserve(returning_images.size());
+    for (const auto& [image_id, bytes] : returning_images) {
+        by_use.emplace_back(lru_cache.GetTick(slot_images[image_id].lru_index), image_id);
+    }
+    std::ranges::sort(by_use, {}, &std::pair<u64, ImageId>::first);
+    for (const auto& [tick, image_id] : by_use) {
+        if (returning_bytes <= returning_bytes_cap) {
+            break;
+        }
+        const auto it = returning_images.find(image_id);
+        returning_bytes -= (std::min)(returning_bytes, it->second);
+        returning_images.erase(it);
+        ++tc_returning_trimmed;
+    }
 }
 
 template <class P>
@@ -584,16 +642,7 @@ void TextureCache<P>::TickFrame() {
         if (gc_memory_critical) {
             ReleaseReturningImages();
         }
-        // Those unused for ReturningImageAge frames may be collected anyway: they leave the cap.
-        std::erase_if(returning_images, [this](const auto& entry) {
-            const ImageBase& image = slot_images[entry.first];
-            if (True(image.flags & ImageFlagBits::Registered) &&
-                frame_tick - lru_cache.GetTick(image.lru_index) < ReturningImageAge) {
-                return false;
-            }
-            returning_bytes -= (std::min)(returning_bytes, entry.second);
-            return true;
-        });
+        TrimReturningImages();
     }
     while (!evicted_order.empty() &&
            frame_tick - evicted_order.front().second > ReturningImageAge) {
@@ -647,6 +696,10 @@ void TextureCache<P>::TickFrame() {
                         budget_check_frames = 0; // thresholds are recomputed below
                         LOG_WARNING(HW_GPU, "Out of device memory: keeping {} MiB more free",
                                     pressure_margin >> 20);
+                        // As after a failed allocation: kept returning images go, and none
+                        // are kept for 600 frames.
+                        returning_off_until = frame_tick + 600;
+                        ReleaseReturningImages();
                     } else if (pressure_margin != 0 && ++pressure_quiet_frames % 600 == 0) {
                         pressure_margin -= (std::min)(pressure_margin, 128_MiB);
                         budget_check_frames = 0;
@@ -780,12 +833,12 @@ void TextureCache<P>::TickFrame() {
         LOG_INFO(HW_GPU,
                  "Texture cache last 600 frames: {} images evicted with a download came back, {} "
                  "kept ({} over the {} MiB cap, {} under memory pressure); {} kept now, {} KiB "
-                 "(peak {} KiB); {} let go for memory pressure",
+                 "(peak {} KiB); {} let go for memory pressure, {} for the cap",
                  tc_returned, tc_returning_kept, tc_returning_over_cap, returning_bytes_cap >> 20,
                  tc_returning_pressure, returning_images.size(), returning_bytes >> 10,
-                 tc_returning_peak_bytes >> 10, tc_returning_released);
+                 tc_returning_peak_bytes >> 10, tc_returning_released, tc_returning_trimmed);
         tc_returned = tc_returning_kept = tc_returning_over_cap = tc_returning_pressure = 0;
-        tc_returning_released = 0;
+        tc_returning_released = tc_returning_trimmed = 0;
         tc_returning_peak_bytes = returning_bytes;
         LOG_INFO(HW_GPU, "Texture cache last 600 frames: {} uploads from guest memory, {} MiB (largest {} MiB, {} by layer)",
                  images_uploaded, uploaded_bytes >> 20, largest_upload >> 20, layer_uploads);
@@ -3514,7 +3567,6 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     Image& new_image = slot_images[new_image_id];
 
     new_image.allocation_tick = frame_tick;
-    KeepIfReturning(new_image_id, new_image);
     {
         // Which shapes are being created (periodic log): format, type, levels, layers, size.
         const u64 key = (u64{static_cast<u32>(new_info.format)} << 56) |
@@ -3754,6 +3806,8 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     }
 
     RegisterImage(new_image_id);
+    // Registered and scaled: its address space and size are final.
+    KeepIfReturning(new_image_id, slot_images[new_image_id]);
     return new_image_id;
 }
 
