@@ -11,7 +11,11 @@
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #elif defined(__linux__)
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <sys/sysinfo.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 #endif
@@ -67,6 +71,29 @@ static MemoryInfo Detect() {
 const MemoryInfo& GetMemInfo() {
     static MemoryInfo mem_info = Detect();
     return mem_info;
+}
+
+std::optional<u64> GetAvailableMemory() {
+#if defined(__linux__)
+    const int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::nullopt;
+    }
+    char text[512];
+    const ssize_t got = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (got <= 0) {
+        return std::nullopt;
+    }
+    text[got] = '\0';
+    const char* const key = std::strstr(text, "MemAvailable:");
+    if (key == nullptr) {
+        return std::nullopt;
+    }
+    return std::strtoull(key + std::strlen("MemAvailable:"), nullptr, 10) * 1024;
+#else
+    return std::nullopt;
+#endif
 }
 
 } // namespace Common

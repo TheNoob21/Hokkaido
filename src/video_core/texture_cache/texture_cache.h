@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <numeric>
 #include <cstdlib>
 #include <limits>
@@ -22,6 +23,7 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
+#include "common/memory_detect.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
@@ -49,6 +51,12 @@ namespace VideoCommon {
     static const bool enabled = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
     return enabled;
 }
+
+/// The texture collector keeps images used within this much wall time (at most the last 511
+/// frames). Its ages of 10, 25 and 50 frames shrink in wall time as the frame rate rises (10
+/// frames are 167 ms at 60 fps), and under a shrinking driver budget it evicted images still in
+/// use, which were then made and uploaded again, or waited for a GPU download.
+inline constexpr std::chrono::milliseconds GcMinAge{2000};
 
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
@@ -146,6 +154,18 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
     bool evict_old_costly = false;
     u64 ticks_to_destroy = 0;
     size_t num_iterations = 0;
+    // Frames back to the newest one that ended at least GcMinAge ago. Images used since are kept
+    // (Configure), but not after an image failed to allocate or while MemAvailable is under
+    // 1.5 GiB. Never more than frame_tick, so the cutoff cannot wrap.
+    u64 floor_ticks = 0;
+    if (!out_of_memory && gc_floor_memory_ok) {
+        const auto now = std::chrono::steady_clock::now();
+        const u64 ring = gc_frame_end_times.size();
+        while (floor_ticks + 1 < ring && floor_ticks < frame_tick &&
+               now - gc_frame_end_times[(frame_tick - floor_ticks - 1) % ring] < GcMinAge) {
+            ++floor_ticks;
+        }
+    }
     const auto Configure = [&](bool allow_aggressive) {
         high_priority_mode = out_of_memory || total_used_memory >= expected_memory;
         aggressive_mode =
@@ -157,6 +177,14 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
             return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
         }();
         ticks_to_destroy = (std::max)(ticks_to_destroy, min_age);
+        // The wall time floor holds while device use is under the critical threshold plus 1/16
+        // of it (at most 512 MiB). Following the driver's budget, critical sits at least 1/8 of
+        // the budget (at most 1 GiB) under it, so this stays inside the budget; past it the
+        // collector runs by frames.
+        if (floor_ticks != 0 &&
+            total_used_memory < critical_memory + (std::min)(critical_memory / 16, u64{512_MiB})) {
+            ticks_to_destroy = (std::max)(ticks_to_destroy, floor_ticks);
+        }
         num_iterations = aggressive_mode ? 40 : (high_priority_mode ? 20 : 10);
     };
     // GPU-written images this pass evicts, copied back to guest memory together after it: one GPU
@@ -426,6 +454,13 @@ void TextureCache<P>::ApplyThresholdOverrides(bool log) {
 
 template <class P>
 void TextureCache<P>::TickFrame() {
+    // The end of frame frame_tick, and now and then MemAvailable, for the collector's age floor:
+    // it is off under 1.5 GiB, short of the low-memory killer.
+    gc_frame_end_times[frame_tick % gc_frame_end_times.size()] = std::chrono::steady_clock::now();
+    if (frame_tick % 30 == 0) {
+        const std::optional<u64> available = Common::GetAvailableMemory();
+        gc_floor_memory_ok = !available || *available >= 1536_MiB;
+    }
     // Upload buffers grown for one huge image (title 1's 341 MiB terrain layer pools) are freed
     // rather than kept for the rest of the session.
     for (auto* const scratch : {&swizzle_data_buffer, &unswizzle_data_buffer}) {

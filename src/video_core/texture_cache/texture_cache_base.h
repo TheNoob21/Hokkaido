@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -737,6 +739,12 @@ private:
 
     u64 modification_tick = 0;
     u64 frame_tick = 0;
+    /// When each recent frame ended (index frame_tick % size), for the collector's age floor in
+    /// wall time (GcMinAge).
+    std::array<std::chrono::steady_clock::time_point, 512> gc_frame_end_times{};
+    /// MemAvailable was at least 1.5 GiB (or unknown) at the last check, every 30 frames: the
+    /// age floor applies.
+    bool gc_floor_memory_ok = true;
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
