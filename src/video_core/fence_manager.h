@@ -150,7 +150,12 @@ public:
             LOG_ERROR(HW_GPU, "Signal of syncpoint {} past the table, ignored", value);
             return;
         }
-        syncpoint_manager.IncrementGuest(value);
+        {
+            // A present this releases runs right after the increment (GPU::CompositeDeferral).
+            const Tegra::GPU::CompositeDeferral composite_deferral;
+            syncpoint_manager.IncrementGuest(value);
+        }
+        Tegra::GPU::RunDeferredComposites();
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
         SignalFence(std::move(func));
     }

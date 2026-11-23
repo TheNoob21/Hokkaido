@@ -237,6 +237,20 @@ public:
 
     void WaitForComposite();
 
+    /// While one lives on a thread, a present that a frame's syncpoint action starts on that
+    /// thread is queued instead of run inside the action, where it held the syncpoint lock and
+    /// often ran before the event that wakes the game. RunDeferredComposites runs the queue.
+    class CompositeDeferral {
+    public:
+        CompositeDeferral();
+        ~CompositeDeferral();
+        CompositeDeferral(const CompositeDeferral&) = delete;
+        CompositeDeferral& operator=(const CompositeDeferral&) = delete;
+    };
+
+    /// Runs, in order, the presents queued on this thread once no CompositeDeferral is left on it.
+    static void RunDeferredComposites();
+
     std::vector<u8> GetAppletCaptureBuffer();
 
     /// Performs any additional setup necessary in order to begin GPU emulation.

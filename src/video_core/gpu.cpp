@@ -9,9 +9,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "common/assert.h"
 #include "common/settings.h"
@@ -45,6 +47,37 @@
 #include "video_core/shader_notify.h"
 
 namespace Tegra {
+
+namespace {
+
+/// Presents queued by syncpoint actions on this thread (GPU::CompositeDeferral).
+struct DeferredComposites {
+    u32 depth{};
+    std::vector<std::function<void()>> pending;
+};
+
+thread_local DeferredComposites t_deferred_composites;
+
+} // Anonymous namespace
+
+GPU::CompositeDeferral::CompositeDeferral() {
+    ++t_deferred_composites.depth;
+}
+
+GPU::CompositeDeferral::~CompositeDeferral() {
+    --t_deferred_composites.depth;
+}
+
+void GPU::RunDeferredComposites() {
+    DeferredComposites& deferred = t_deferred_composites;
+    while (deferred.depth == 0 && !deferred.pending.empty()) {
+        std::vector<std::function<void()>> run;
+        run.swap(deferred.pending);
+        for (auto& composite : run) {
+            composite();
+        }
+    }
+}
 
 struct GPU::Impl {
     explicit Impl(Core::System& system_, bool is_async_, bool use_nvdec_)
@@ -389,12 +422,24 @@ struct GPU::Impl {
                         }
                         free_swap_counters.push_back(current_request_counter);
                     }
+                    // Run by the increment of the frame's fence (FenceManager::SignalSyncPoint)
+                    // or below: the present follows the increment there, at the same point in
+                    // the command order, after the game's wake and outside the syncpoint lock.
+                    if (t_deferred_composites.depth != 0) {
+                        t_deferred_composites.pending.emplace_back(
+                            [this, composite_layers] { renderer->Composite(composite_layers); });
+                        return;
+                    }
                     renderer->Composite(composite_layers);
                 };
-                for (size_t i = 0; i < num_fences; i++) {
-                    syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
-                                                          composite_fences[i].value, executer);
+                {
+                    const CompositeDeferral deferral;
+                    for (size_t i = 0; i < num_fences; i++) {
+                        syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
+                                                              composite_fences[i].value, executer);
+                    }
                 }
+                RunDeferredComposites();
             });
         gpu_thread.TickGPU(is_async);
     }
