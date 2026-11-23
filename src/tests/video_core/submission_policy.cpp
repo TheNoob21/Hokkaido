@@ -12,6 +12,7 @@ namespace {
 
 using Vulkan::SubmissionPolicy::Action;
 using Vulkan::SubmissionPolicy::Advance;
+using Vulkan::SubmissionPolicy::DefaultAndroidDispatchDraws;
 using Vulkan::SubmissionPolicy::DefaultNativeBudget;
 using Vulkan::SubmissionPolicy::ParseBudget;
 
@@ -85,6 +86,29 @@ TEST_CASE("Legacy and Android submission schedules remain unchanged",
                     submissions += action == Action::Flush;
                 }
                 REQUIRE(submissions == 3);
+            }
+        }
+    }
+}
+
+TEST_CASE("Android dispatch intervals keep the flush cadence", "[video_core][submission_policy]") {
+    REQUIRE(DefaultAndroidDispatchDraws == 16);
+    for (const bool native : {false, true}) {
+        for (const u32 draws : {4U, 8U, DefaultAndroidDispatchDraws, 64U, 512U}) {
+            CAPTURE(native, draws);
+            u32 counter{};
+            u32 reference{};
+            for (u32 work = 1; work <= 515 * 3; ++work) {
+                const auto action = Advance(counter, native, true, 128, 4096, draws);
+                const auto old_action = Advance(reference, native, true);
+                REQUIRE(counter == reference);
+                if (old_action == Action::Flush) {
+                    REQUIRE(action == Action::Flush);
+                } else if (old_action == Action::Dispatch && (counter % draws) == draws - 1) {
+                    REQUIRE(action == Action::Dispatch);
+                } else {
+                    REQUIRE(action == Action::None);
+                }
             }
         }
     }

@@ -11,6 +11,9 @@
 namespace Vulkan::SubmissionPolicy {
 
 inline constexpr u32 DefaultNativeBudget = 128;
+/// Draws between dispatches to the Vulkan worker on Android. It was 4: the worker slept nearly
+/// every time, and its futex wake took about 8 % of the GPU back thread.
+inline constexpr u32 DefaultAndroidDispatchDraws = 16;
 
 enum class Action {
     None,
@@ -30,8 +33,12 @@ inline std::optional<u32> ParseBudget(std::string_view value) {
     return budget;
 }
 
+/// Android checks every 4 draws: it flushes at the first check at or past 512 draws, and
+/// dispatches at the checks before that which end a group of `android_dispatch_draws` (a power of
+/// two, 4 or more; 4 dispatches at every check).
 constexpr Action Advance(u32& counter, bool native, bool android,
-                         u32 native_budget = DefaultNativeBudget, u32 legacy_budget = 4096) {
+                         u32 native_budget = DefaultNativeBudget, u32 legacy_budget = 4096,
+                         u32 android_dispatch_draws = 4) {
     ++counter;
     if (native && !android) {
         if (counter >= native_budget) {
@@ -45,6 +52,10 @@ constexpr Action Advance(u32& counter, bool native, bool android,
         return Action::None;
     }
     if (counter < (android ? 512U : legacy_budget)) {
+        const u32 dispatch_mask = android_dispatch_draws - 1;
+        if (android && (counter & dispatch_mask) != dispatch_mask) {
+            return Action::None;
+        }
         return Action::Dispatch;
     }
     counter = 0;
