@@ -68,7 +68,11 @@ private:
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
         _mm_pause();
 #elif defined(__aarch64__)
-        asm volatile("yield");
+        // `yield` is close to free on current arm64 cores, so SpinCount of them ended in well
+        // under a microsecond and waiters fell into the futex wait (sched_yield polling in
+        // libc++), ~6 % of the GPU back thread in Ocarina of Time. `isb` waits for the pipeline
+        // to drain, which brings the spin near its intended ~10 us.
+        asm volatile("isb" ::: "memory");
 #endif
     }
 
