@@ -3602,6 +3602,10 @@ public:
              "CalculateDecoderImagePoolBuffer"},
             {901, &INx2GraphicsSystemSession::Stub, "VideoInitialize (guessed)"},
             {902, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSession (guessed)"},
+            // 903 takes no arguments; Ocarina of Time sends it during play after a video teardown.
+            // Unhandled, it is an unimplemented command, which aborts with auto-stubbing off. Its
+            // place between 901/902 and 905/906 suggests Finalize.
+            {903, &INx2GraphicsSystemSession::StubReplyZeroed, "VideoFinalize (guessed)"},
             {905, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSessionWithFlag"},
             {906, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSessionWithVersion"},
             {1001, &INx2GraphicsSystemSession::Stub, "VideoInitialize2 (guessed)"},
