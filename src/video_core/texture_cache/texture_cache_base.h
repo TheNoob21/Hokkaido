@@ -747,6 +747,54 @@ private:
     bool gc_floor_memory_ok = true;
     /// The age floor stays off until this frame after an image failed to allocate.
     u64 gc_floor_off_until = 0;
+    /// MemAvailable was under 768 MiB at the last check: kept returning images are let go.
+    bool gc_memory_critical = false;
+
+    /// Images the collector evicted with a download, made again within ReturningImageAge frames,
+    /// are kept until unused for ReturningImageAge frames (KeepIfReturning).
+    static constexpr u64 ReturningImageAge = 600;
+    /// Bounds of the table of evicted images and of the kept images (besides their bytes).
+    static constexpr size_t MaxEvictedImages = 4096;
+    static constexpr size_t MaxReturningImages = 1024;
+    /// An image the collector evicted with a download: address space, address and shape.
+    struct EvictedImageKey {
+        GPUVAddr gpu_addr;
+        u64 shape;
+        u64 guest_size_bytes;
+        size_t address_space;
+        bool operator==(const EvictedImageKey&) const = default;
+    };
+    struct EvictedImageKeyHash {
+        size_t operator()(const EvictedImageKey& key) const noexcept {
+            const u64 hash = key.gpu_addr ^ (key.shape * 0x9E3779B97F4A7C15ULL) ^
+                             (key.guest_size_bytes << 20) ^ (u64{key.address_space} << 56);
+            return static_cast<size_t>(hash ^ (hash >> 29));
+        }
+    };
+    [[nodiscard]] static EvictedImageKey MakeEvictedImageKey(const ImageBase& image,
+                                                             size_t address_space);
+    /// Notes an image the collector evicts with a download.
+    void RememberEvictedImage(const ImageBase& image);
+    /// Keeps a new image that the collector evicted with a download a short while ago.
+    void KeepIfReturning(ImageId image_id, const Image& image);
+    /// The image is a kept returning image used within the last ReturningImageAge frames.
+    [[nodiscard]] bool IsKeptReturningImage(ImageId image_id, const ImageBase& image) const;
+    /// Lets every kept returning image go (memory pressure).
+    void ReleaseReturningImages();
+    /// Evicted images by key, with the frame of the eviction; evicted_order holds the same
+    /// entries oldest first, to expire them.
+    std::unordered_map<EvictedImageKey, u64, EvictedImageKeyHash> evicted_images;
+    std::deque<std::pair<EvictedImageKey, u64>> evicted_order;
+    /// Kept returning images and the device memory each counts for.
+    std::unordered_map<ImageId, u64> returning_images;
+    u64 returning_bytes{};
+    u64 returning_bytes_cap{};   ///< EDEN_NX2_TC_RETURN_MIB, 64 MiB by default; 0 turns it off
+    u64 tc_returned{};           ///< Evicted images made again in time (last 600 frames)
+    u64 tc_returning_kept{};     ///< Of them, kept
+    u64 tc_returning_over_cap{}; ///< Not kept: the cap was reached
+    u64 tc_returning_pressure{}; ///< Not kept: memory pressure
+    u64 tc_returning_released{}; ///< Kept images let go for memory pressure
+    u64 tc_returning_peak_bytes{};
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};

@@ -70,6 +70,10 @@ TextureCache<P>::TextureCache(Runtime& runtime_, Tegra::MaxwellDeviceMemoryManag
     : runtime{runtime_}, device_memory{device_memory_} {
     debug_stats = std::getenv("EDEN_NX2_TC_LOG") != nullptr &&
                   Common::Log::IsLevelEnabled(Common::Log::Class::HW_GPU, Common::Log::Level::Debug);
+    // EDEN_NX2_TC_RETURN_MIB=<MiB>: the cap on kept returning images (KeepIfReturning); 0 is off.
+    const char* const return_mib = std::getenv("EDEN_NX2_TC_RETURN_MIB");
+    returning_bytes_cap = (return_mib != nullptr ? std::strtoull(return_mib, nullptr, 10) : 64ULL)
+                          << 20;
 
     // Configure null sampler
     TSCEntry sampler_descriptor{};
@@ -161,7 +165,9 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
     // is under 1.5 GiB. Never more than frame_tick, so the cutoff cannot wrap.
     if (out_of_memory) {
         // Off for the next 600 frames too, not just this pass: the collector runs from TickFrame.
+        // Kept returning images go too, and no new ones are kept meanwhile.
         gc_floor_off_until = frame_tick + 600;
+        ReleaseReturningImages();
     }
     u64 floor_ticks = 0;
     if (frame_tick >= gc_floor_off_until && gc_floor_memory_ok) {
@@ -216,6 +222,10 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
         if (True(image.flags & ImageFlagBits::IsDecoding)) {
             return false;
         }
+        if (False(image.flags & ImageFlagBits::BadOverlap) &&
+            IsKeptReturningImage(image_id, image)) {
+            return false;
+        }
         const bool must_download =
             IsDownloadable(image) && False(image.flags & ImageFlagBits::BadOverlap);
         if (out_must_download != nullptr) {
@@ -255,6 +265,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
                 .sparse = True(image.flags & ImageFlagBits::Sparse),
             });
             ++gc_download_deletes;
+            RememberEvictedImage(image);
         } else {
             MarkStale(image); // before UntrackImage (see MarkStale)
         }
@@ -384,6 +395,94 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
 }
 
 template <class P>
+typename TextureCache<P>::EvictedImageKey TextureCache<P>::MakeEvictedImageKey(
+    const ImageBase& image, size_t address_space) {
+    const ImageInfo& info = image.info;
+    const u64 shape = (u64{static_cast<u32>(info.format)} << 56) |
+                      (u64{static_cast<u32>(info.type) & 0xF} << 52) |
+                      (u64{static_cast<u32>(info.resources.levels) & 0xF} << 48) |
+                      (u64{static_cast<u32>(info.resources.layers) & 0xFFF} << 36) |
+                      (u64{info.size.width & 0x3FFFF} << 18) | (info.size.height & 0x3FFFF);
+    return EvictedImageKey{
+        .gpu_addr = image.gpu_addr,
+        .shape = shape,
+        .guest_size_bytes = image.guest_size_bytes,
+        .address_space = address_space,
+    };
+}
+
+// Some games render a fixed set of small targets in turn (Ocarina of Time: ~3 a frame, ~0.23 MiB
+// each, even standing still). Under pressure the collector evicted each one when its age ran out,
+// waited for the GPU to copy it back, and the game asked for it again a few frames later: 1,800
+// downloads and creations every 600 frames, device memory unchanged, and 8-14 ms end-of-frame
+// stalls in 15-26% of frames. A 600-frame minimum age for every image ended that (downloads 0-20
+// per 600 frames, stalls over 8 ms in 17% -> 2% of frames) but kept ~230 MB more. So only an
+// image made again within 600 frames of such an eviction is kept, until it goes 600 frames
+// unused, up to 64 MiB of them (~280 images of that size). Images the collector never evicted
+// with a download are collected as before.
+template <class P>
+void TextureCache<P>::RememberEvictedImage(const ImageBase& image) {
+    if (returning_bytes_cap == 0) {
+        return;
+    }
+    const EvictedImageKey key = MakeEvictedImageKey(image, image.address_space);
+    evicted_images.insert_or_assign(key, frame_tick);
+    evicted_order.emplace_back(key, frame_tick);
+    if (evicted_order.size() > MaxEvictedImages) {
+        const auto& [oldest_key, oldest_frame] = evicted_order.front();
+        if (const auto it = evicted_images.find(oldest_key);
+            it != evicted_images.end() && it->second == oldest_frame) {
+            evicted_images.erase(it);
+        }
+        evicted_order.pop_front();
+    }
+}
+
+template <class P>
+void TextureCache<P>::KeepIfReturning(ImageId image_id, const Image& image) {
+    if (evicted_images.empty()) {
+        return;
+    }
+    const auto it = evicted_images.find(MakeEvictedImageKey(image, current_address_space));
+    if (it == evicted_images.end()) {
+        return;
+    }
+    const bool in_time = frame_tick - it->second <= ReturningImageAge;
+    evicted_images.erase(it);
+    if (!in_time) {
+        return;
+    }
+    ++tc_returned;
+    if (frame_tick < gc_floor_off_until || gc_memory_critical) {
+        ++tc_returning_pressure;
+        return;
+    }
+    const u64 bytes = ImageMemoryBytes(image);
+    if (returning_bytes + bytes > returning_bytes_cap ||
+        returning_images.size() >= MaxReturningImages) {
+        ++tc_returning_over_cap;
+        return;
+    }
+    returning_images.insert_or_assign(image_id, bytes);
+    returning_bytes += bytes;
+    tc_returning_peak_bytes = (std::max)(tc_returning_peak_bytes, returning_bytes);
+    ++tc_returning_kept;
+}
+
+template <class P>
+bool TextureCache<P>::IsKeptReturningImage(ImageId image_id, const ImageBase& image) const {
+    return !returning_images.empty() && returning_images.contains(image_id) &&
+           frame_tick - lru_cache.GetTick(image.lru_index) < ReturningImageAge;
+}
+
+template <class P>
+void TextureCache<P>::ReleaseReturningImages() {
+    tc_returning_released += returning_images.size();
+    returning_images.clear();
+    returning_bytes = 0;
+}
+
+template <class P>
 void TextureCache<P>::MarkStale(const ImageBase& image) {
     if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
         False(image.flags & ImageFlagBits::GpuModified) ||
@@ -478,6 +577,32 @@ void TextureCache<P>::TickFrame() {
     if (frame_tick % 30 == 0) {
         const std::optional<u64> available = Common::GetAvailableMemory();
         gc_floor_memory_ok = !available || *available >= 1536_MiB;
+        // Kept returning images stay kept under the floor's 1.5 GiB: they come back within
+        // frames, so evicting them frees no memory and only adds a GPU wait. Under 768 MiB, near
+        // the low-memory killer, they go like everything else.
+        gc_memory_critical = available && *available < 768_MiB;
+        if (gc_memory_critical) {
+            ReleaseReturningImages();
+        }
+        // Those unused for ReturningImageAge frames may be collected anyway: they leave the cap.
+        std::erase_if(returning_images, [this](const auto& entry) {
+            const ImageBase& image = slot_images[entry.first];
+            if (True(image.flags & ImageFlagBits::Registered) &&
+                frame_tick - lru_cache.GetTick(image.lru_index) < ReturningImageAge) {
+                return false;
+            }
+            returning_bytes -= (std::min)(returning_bytes, entry.second);
+            return true;
+        });
+    }
+    while (!evicted_order.empty() &&
+           frame_tick - evicted_order.front().second > ReturningImageAge) {
+        const auto& [key, frame] = evicted_order.front();
+        if (const auto it = evicted_images.find(key);
+            it != evicted_images.end() && it->second == frame) {
+            evicted_images.erase(it);
+        }
+        evicted_order.pop_front();
     }
     // Upload buffers grown for one huge image (title 1's 341 MiB terrain layer pools) are freed
     // rather than kept for the rest of the session.
@@ -652,6 +777,16 @@ void TextureCache<P>::TickFrame() {
                  images_created, images_deleted, gc_deletes + gc_costly_deletes, gc_costly_deletes,
                  gc_download_deletes,
                  async_decodes_queued, astc_opaque_images, astc_alpha_images);
+        LOG_INFO(HW_GPU,
+                 "Texture cache last 600 frames: {} images evicted with a download came back, {} "
+                 "kept ({} over the {} MiB cap, {} under memory pressure); {} kept now, {} KiB "
+                 "(peak {} KiB); {} let go for memory pressure",
+                 tc_returned, tc_returning_kept, tc_returning_over_cap, returning_bytes_cap >> 20,
+                 tc_returning_pressure, returning_images.size(), returning_bytes >> 10,
+                 tc_returning_peak_bytes >> 10, tc_returning_released);
+        tc_returned = tc_returning_kept = tc_returning_over_cap = tc_returning_pressure = 0;
+        tc_returning_released = 0;
+        tc_returning_peak_bytes = returning_bytes;
         LOG_INFO(HW_GPU, "Texture cache last 600 frames: {} uploads from guest memory, {} MiB (largest {} MiB, {} by layer)",
                  images_uploaded, uploaded_bytes >> 20, largest_upload >> 20, layer_uploads);
         LOG_INFO(HW_GPU,
@@ -3379,6 +3514,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     Image& new_image = slot_images[new_image_id];
 
     new_image.allocation_tick = frame_tick;
+    KeepIfReturning(new_image_id, new_image);
     {
         // Which shapes are being created (periodic log): format, type, levels, layers, size.
         const u64 key = (u64{static_cast<u32>(new_info.format)} << 56) |
@@ -4328,6 +4464,12 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     if constexpr (requires { runtime.IsFree(u64{}); }) {
         // Even the collector's immediate-delete path must respect SGSR2's recorded use.
         immediate_delete &= runtime.IsFree(image.oot_temporal_tick);
+    }
+    if (!returning_images.empty()) {
+        if (const auto it = returning_images.find(image_id); it != returning_images.end()) {
+            returning_bytes -= (std::min)(returning_bytes, it->second);
+            returning_images.erase(it);
+        }
     }
     ++images_deleted;
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
