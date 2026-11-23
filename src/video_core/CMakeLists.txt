@@ -100,6 +100,7 @@ add_library(video_core STATIC
     macro_turing.h
     fence_manager.h
     gpu.cpp
+    vertex_input_cache.h
     gpu.h
     gpu_timestamp.h
     gpu_split.cpp
