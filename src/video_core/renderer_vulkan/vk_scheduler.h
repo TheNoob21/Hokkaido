@@ -49,6 +49,17 @@ class UploadBatch;
 
 struct QueryCacheParams;
 
+/// What a timed item of the GPU work trace is: mesh emulation's dispatches and draws by role.
+enum class GpuWorkRole : u8 {
+    Generic,
+    Task,         ///< task program dispatch
+    Distribution, ///< distribution pass after a task dispatch
+    MeshIndirect, ///< mesh program dispatch after a task, as many workgroups as the tasks asked
+    MeshDirect,   ///< mesh program dispatch without a task
+    MeshDraw,     ///< draw of the emulation's output
+    Count,
+};
+
 /// The scheduler abstracts command buffer and fence management with an interface that's able to do
 /// OpenGL-like operations on Vulkan command buffers.
 class Scheduler {
@@ -103,15 +114,17 @@ public:
     void TraceComputePipeline(u64 hash);
     /// Worker thread, inside a recorded command: timestamps one draw or dispatch of a sampled
     /// submission. A draw passes its vertex and fragment hashes, a dispatch its compute hash.
+    /// Mesh emulation work also passes its role, summed per role in the DKB mesh_work line.
     template <typename Func>
     void TraceGpuWork(vk::CommandBuffer cmdbuf, u64 hash, u64 fragment_hash,
-                      std::array<u32, 3> size, Func&& work) {
+                      std::array<u32, 3> size, Func&& work,
+                      GpuWorkRole role = GpuWorkRole::Generic) {
         if (!trace_gpu_recording || !trace_work_pool || trace_work_count == TraceMaxWork) {
             work();
             return;
         }
         const u32 query = trace_work_count * 2;
-        trace_work_items[trace_work_count++] = {hash, fragment_hash, size};
+        trace_work_items[trace_work_count++] = {hash, fragment_hash, size, role};
         cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_work_pool, query);
         work();
         cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_work_pool, query + 1);
@@ -548,6 +561,7 @@ private:
         u64 fragment_hash{};
         /// Dispatch grid, or vertex and instance counts of a draw; zero when indirect.
         std::array<u32, 3> size{};
+        GpuWorkRole role{};
     };
     vk::QueryPool trace_work_pool;
     std::vector<WorkTrace> trace_work_items;

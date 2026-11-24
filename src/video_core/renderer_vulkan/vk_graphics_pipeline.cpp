@@ -1167,8 +1167,11 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         if (!IsBuilt()) {
             scheduler.Record([this](vk::CommandBuffer) { build->Wait(!worker_only_build); });
         }
+        // Programs of the timed dispatches; the distribution pass is listed under the mesh one.
+        const u64 mesh_hash{key.unique_hashes[mesh_emulation->mesh_stage + 1]};
+        const u64 task_hash{mesh_emulation->has_task ? key.unique_hashes[1] : 0};
         scheduler.Record([this, descriptor_data, groups = mesh_groups, capacity = mesh_capacity,
-                          task_buffers = mesh_task_buffers,
+                          task_buffers = mesh_task_buffers, mesh_hash, task_hash,
                           rescaling_data = rescaling.Data(), is_rescaling = texture_cache.IsRescaling(),
                           uses_render_area = render_area.uses_render_area,
                           render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
@@ -1221,7 +1224,9 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             if (!has_task) {
                 cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
                 bind_program_state();
-                cmdbuf.Dispatch(groups, 1, 1);
+                scheduler.TraceGpuWork(
+                    cmdbuf, mesh_hash, 0, {groups, 1, 1}, [&] { cmdbuf.Dispatch(groups, 1, 1); },
+                    GpuWorkRole::MeshDirect);
                 memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
@@ -1231,7 +1236,9 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             //    word 1).
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *task_compute_pipeline);
             bind_program_state();
-            cmdbuf.Dispatch(groups, 1, 1);
+            scheduler.TraceGpuWork(
+                cmdbuf, task_hash, 0, {groups, 1, 1}, [&] { cmdbuf.Dispatch(groups, 1, 1); },
+                GpuWorkRole::Task);
             memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -1273,7 +1280,9 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                                       distribution_set, nullptr);
             cmdbuf.PushConstants(*distribution_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                  sizeof(constants), &constants);
-            cmdbuf.Dispatch(1, 1, 1);
+            scheduler.TraceGpuWork(
+                cmdbuf, mesh_hash, 0, {1, 1, 1}, [&] { cmdbuf.Dispatch(1, 1, 1); },
+                GpuWorkRole::Distribution);
             // The host reads the arena counter once the submission finishes.
             memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
@@ -1284,7 +1293,10 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             // 3. The mesh workgroups, as many as the tasks asked for (up to the arena's end).
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
             bind_program_state();
-            cmdbuf.DispatchIndirect(task_buffers[2].buffer, task_buffers[2].offset);
+            scheduler.TraceGpuWork(
+                cmdbuf, mesh_hash, 0, {},
+                [&] { cmdbuf.DispatchIndirect(task_buffers[2].buffer, task_buffers[2].offset); },
+                GpuWorkRole::MeshIndirect);
             memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);

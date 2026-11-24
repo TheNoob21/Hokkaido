@@ -896,6 +896,7 @@ void Scheduler::ReportWorkTimes() {
         std::array<u32, 3> max_size{};
     };
     std::map<std::pair<u64, u64>, Totals> by_shaders;
+    std::array<Totals, static_cast<size_t>(GpuWorkRole::Count)> by_role{};
     double total_ms{};
     for (u32 i = 0; i < count; ++i) {
         if (results[i * 2].available == 0 || results[i * 2 + 1].available == 0) {
@@ -906,13 +907,16 @@ void Scheduler::ReportWorkTimes() {
                               trace_timestamp_bits)) *
                           trace_timestamp_period / 1e6;
         const WorkTrace& item = trace_work_items[i];
-        Totals& totals = by_shaders[{item.hash, item.fragment_hash}];
-        totals.total_ms += ms;
-        ++totals.count;
-        if (ms > totals.max_ms) {
-            totals.max_ms = ms;
-            totals.max_size = item.size;
-        }
+        const auto add = [&](Totals& totals) {
+            totals.total_ms += ms;
+            ++totals.count;
+            if (ms > totals.max_ms) {
+                totals.max_ms = ms;
+                totals.max_size = item.size;
+            }
+        };
+        add(by_shaders[{item.hash, item.fragment_hash}]);
+        add(by_role[static_cast<size_t>(item.role)]);
         total_ms += ms;
     }
     std::vector<std::pair<std::pair<u64, u64>, Totals>> sorted(by_shaders.begin(),
@@ -935,6 +939,32 @@ void Scheduler::ReportWorkTimes() {
     LOG_INFO(Render_Vulkan,
              "DKB gpu_work renderer_frame={} timed={} timed_sum_ms={:.3f} slowest:{}",
              trace_sample_frame, count, total_ms, slowest);
+    const auto role = [&](GpuWorkRole which) -> const Totals& {
+        return by_role[static_cast<size_t>(which)];
+    };
+    const Totals& draws = role(GpuWorkRole::MeshDraw);
+    double expand_ms{};
+    u32 expand_items{};
+    for (const GpuWorkRole which : {GpuWorkRole::Task, GpuWorkRole::Distribution,
+                                    GpuWorkRole::MeshIndirect, GpuWorkRole::MeshDirect}) {
+        expand_ms += role(which).total_ms;
+        expand_items += role(which).count;
+    }
+    if (expand_items == 0 && draws.count == 0) {
+        return;
+    }
+    // Raw timestamp time; on tiling drivers a timestamp inside a render pass can land before
+    // the draw's pixels are done, so the draw time is a lower bound.
+    const auto text = [](const Totals& totals) {
+        return fmt::format("{:.3f}ms/{}x", totals.total_ms, totals.count);
+    };
+    LOG_INFO(Render_Vulkan,
+             "DKB mesh_work renderer_frame={} expand_ms={:.3f} expand_items={} draw_ms={:.3f} "
+             "draw_items={} task={} distribution={} mesh_indirect={} mesh_direct={} draws={}",
+             trace_sample_frame, expand_ms, expand_items, draws.total_ms, draws.count,
+             text(role(GpuWorkRole::Task)), text(role(GpuWorkRole::Distribution)),
+             text(role(GpuWorkRole::MeshIndirect)), text(role(GpuWorkRole::MeshDirect)),
+             text(draws));
 }
 
 void Scheduler::TraceGpuSubmission() {
