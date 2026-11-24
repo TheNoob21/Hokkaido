@@ -301,7 +301,8 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
 
 /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
 /// PrimitiveVertices() indices it holds: unused slots, primitives with every vertex off screen
-/// and bad indices.
+/// and bad indices, and how many workgroups hold none (every slot unused or degenerate). The
+/// frame trace's samples only count the workgroups.
 void RasterizerVulkan::ReadMeshEmulationProbe() {
     const MeshEmulationProbe probe{mesh_probe};
     mesh_probe.pending = false;
@@ -328,12 +329,13 @@ void RasterizerVulkan::ReadMeshEmulationProbe() {
         }
         return result;
     };
-    u64 triangles{}, degenerate{}, outside{}, bad_index{};
+    u64 triangles{}, degenerate{}, outside{}, bad_index{}, empty_groups{};
     std::string sample;
     const u32 corners{probe.primitive_vertices};
     for (u32 group = 0; group < probe.groups; ++group) {
         const u64 base{u64{group} * probe.block_words};
         const u64 index_base{base + u64{probe.max_vertices} * probe.vertex_lines};
+        const u64 group_primitives{triangles};
         for (u32 primitive = 0; primitive < probe.max_primitives; ++primitive) {
             std::array<u32, 3> storage{};
             for (u32 corner = 0; corner < corners; ++corner) {
@@ -371,11 +373,22 @@ void RasterizerVulkan::ReadMeshEmulationProbe() {
                 }
             }
         }
+        empty_groups += triangles == group_primitives ? 1 : 0;
+    }
+    if (Common::DkbFrameTrace::Enabled()) {
+        ++trace_mesh_probe_draws;
+        trace_mesh_probe_groups += probe.groups;
+        trace_mesh_probe_empty += empty_groups;
+    }
+    if (!probe.log) {
+        return;
     }
     LOG_INFO(Render_Vulkan,
-             "Mesh emulation probe frame {}: {} groups, {} primitives of {} vertices ({} unused "
-             "slots), {} with every vertex off screen, {} with a bad index; first primitives:{}",
-             probe.frame, probe.groups, triangles, corners, degenerate, outside, bad_index, sample);
+             "Mesh emulation probe frame {}: {} groups ({} without primitives), {} primitives of "
+             "{} vertices ({} unused slots), {} with every vertex off screen, {} with a bad index; "
+             "first primitives:{}",
+             probe.frame, probe.groups, empty_groups, triangles, corners, degenerate, outside,
+             bad_index, sample);
 }
 
 const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
@@ -1007,8 +1020,21 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         // host-visible download buffer, as device-local ones are not mapped on every GPU).
         static const bool probe{std::getenv("EDEN_NX2_MESH_EMULATION_PROBE") != nullptr};
         const bool has_task{pipeline->MeshEmulationHasTask()};
-        const bool probe_draw{probe && !has_task && !mesh_probe.pending && groups != 0 &&
-                              render_trace_frame % 60 == 0};
+        const bool probe_eligible{!has_task && !mesh_probe.pending && groups != 0};
+        const bool probe_logged{probe && probe_eligible && render_trace_frame % 60 == 0};
+        bool probe_traced{};
+        if (probe_eligible && !probe_logged && Common::DkbFrameTrace::Enabled()) {
+            if (!trace_mesh_probe_armed &&
+                trace_mesh_probe_rate.Ready(std::chrono::steady_clock::now())) {
+                trace_mesh_probe_armed = true;
+                trace_mesh_probe_skip = (trace_mesh_probe_samples++ * 5) % 16;
+            }
+            if (trace_mesh_probe_armed && trace_mesh_probe_skip-- == 0) {
+                trace_mesh_probe_armed = false;
+                probe_traced = true;
+            }
+        }
+        const bool probe_draw{probe_logged || probe_traced};
         // With a task program the draw's groups are task workgroups. The mesh workgroups they ask
         // for are only known on the GPU, so their output goes to the submission's arena.
         const u64 block_bytes{pipeline->MeshEmulationBlockBytes()};
@@ -1097,6 +1123,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                 .primitive_vertices = setup.primitive_vertices,
                 .position_lines = setup.position_lines,
                 .pending = true,
+                .log = probe_logged,
             };
             mesh_probe_this_draw = true;
         } else if (probe_draw && output.mapped_span.empty()) {
@@ -3672,6 +3699,29 @@ void RasterizerVulkan::TickFrame() {
                      static_cast<double>(trace_draws) / trace_window_frames,
                      static_cast<double>(trace_zero_direct) / trace_window_frames);
             trace_draws = trace_skipped = trace_indirect = trace_zero_direct = 0;
+            const MeshBatch::Stats mesh{scheduler.TakeMeshStats()};
+            if (mesh.draws != 0 || trace_mesh_probe_draws != 0) {
+                const double frames = static_cast<double>(trace_window_frames);
+                const auto& lengths = mesh.run_lengths;
+                LOG_INFO(Render_Vulkan,
+                         "DKB mesh through_frame={} frames={} draws={} dispatches={} "
+                         "pass_breaks={} draws_per_frame={:.1f} dispatches_per_frame={:.1f} "
+                         "pass_breaks_per_frame={:.1f} runs={} run_draws={} run_mean={:.2f} "
+                         "run_max={} runs_1={} runs_2={} runs_3_4={} runs_5_8={} runs_9_plus={} "
+                         "sampled_draws={} sampled_groups={} empty_groups={} empty_share={:.3f} "
+                         "(totals since previous line)",
+                         trace_frame, trace_window_frames, mesh.draws, mesh.dispatches,
+                         mesh.pass_breaks, mesh.draws / frames, mesh.dispatches / frames,
+                         mesh.pass_breaks / frames, mesh.runs, mesh.run_draws,
+                         mesh.runs != 0 ? static_cast<double>(mesh.run_draws) / mesh.runs : 0.0,
+                         mesh.run_max, lengths[0], lengths[1], lengths[2], lengths[3],
+                         lengths[4], trace_mesh_probe_draws, trace_mesh_probe_groups,
+                         trace_mesh_probe_empty,
+                         trace_mesh_probe_groups != 0
+                             ? static_cast<double>(trace_mesh_probe_empty) / trace_mesh_probe_groups
+                             : 0.0);
+                trace_mesh_probe_draws = trace_mesh_probe_groups = trace_mesh_probe_empty = 0;
+            }
             trace_window_frames = 0;
             trace_capture_dropped = trace_failure_details = 0;
             trace_rate.next = now + std::chrono::seconds{1};

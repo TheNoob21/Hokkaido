@@ -90,6 +90,7 @@ add_executable(tests
     video_core/spirv_fragment_shuffle.cpp
     video_core/phi_identity_operand.cpp
     video_core/mesh_fallback.cpp
+    video_core/mesh_batch.cpp
     video_core/mesh_buffer_lifetime.cpp
     video_core/mesh_vertex_input.cpp
     video_core/vertex_input_cache.cpp

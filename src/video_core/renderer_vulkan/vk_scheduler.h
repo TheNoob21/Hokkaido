@@ -30,6 +30,7 @@
 #include "common/settings.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
+#include "video_core/renderer_vulkan/mesh_batch.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -180,6 +181,25 @@ public:
     /// Changes whenever a render pass begins or ends.
     u64 RenderPassSerial() const {
         return render_pass_serial;
+    }
+
+    /// Mesh emulation counters: an emulated draw with its expansion's dispatch count, before it
+    /// ends the open render pass.
+    void NoteMeshDraw(u32 dispatches) {
+        mesh_runs.OnDraw(IsRenderPassActive(), render_pass_serial, mesh_stats);
+        ++mesh_stats.draws;
+        mesh_stats.dispatches += dispatches;
+        mesh_stats.pass_breaks += IsRenderPassActive() ? 1 : 0;
+    }
+
+    /// Mesh emulation counters: the emulated draw requested its render pass.
+    void NoteMeshDrawPass() {
+        mesh_runs.OnDrawPass(render_pass_serial);
+    }
+
+    /// Mesh emulation counters since the last call (frame trace).
+    MeshBatch::Stats TakeMeshStats() {
+        return std::exchange(mesh_stats, {});
     }
 
     /// The graphics pipeline bound in the current command buffer, if the scheduler knows it.
@@ -520,6 +540,8 @@ private:
     bool compute_writes_pending{};
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
+    MeshBatch::RunTracker mesh_runs;
+    MeshBatch::Stats mesh_stats;
     std::unique_ptr<CommandPool> command_pool;
 
     std::unique_ptr<UploadBatch> upload_batch;

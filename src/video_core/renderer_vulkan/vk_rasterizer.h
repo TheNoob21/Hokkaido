@@ -429,8 +429,18 @@ private:
         u32 primitive_vertices{3};
         std::array<u32, 4> position_lines{};
         bool pending{};
+        bool log{}; ///< EDEN_NX2_MESH_EMULATION_PROBE: log the read; else only count (trace)
     } mesh_probe;
     void ReadMeshEmulationProbe();
+    /// Frame trace: an emulated draw without a task is read back about once a second (skipping
+    /// a few eligible draws so different ones are seen), for the share of empty workgroups.
+    Common::DkbFrameTrace::RateLimit trace_mesh_probe_rate;
+    u32 trace_mesh_probe_skip{};
+    u32 trace_mesh_probe_samples{};
+    bool trace_mesh_probe_armed{};
+    u64 trace_mesh_probe_draws{};
+    u64 trace_mesh_probe_groups{};
+    u64 trace_mesh_probe_empty{};
     /// Mesh emulation with a task program: the output arena every task draw of a submission
     /// allocates its mesh workgroups from, and its host-visible counter of allocated words.
     struct MeshArena {
