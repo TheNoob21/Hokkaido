@@ -135,6 +135,8 @@ private:
     size_t current_delete_level = 0;
     u64 buffer_index = 0;
     u64 unique_ids{};
+    /// Current tick right after the staging cap's last finish.
+    u64 cap_finish_tick{};
 };
 
 } // namespace Vulkan

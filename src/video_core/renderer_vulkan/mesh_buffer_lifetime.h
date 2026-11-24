@@ -30,6 +30,16 @@ inline bool RetickAfterFinish(std::uint64_t& tick, bool deferred, std::uint64_t 
     return TouchTick(tick, false, current);
 }
 
+/// Whether an over-cap staging request finishes the GPU. With nothing submitted since the cap's
+/// previous finish (`after_last_finish` is the tick that finish left current), a finish frees no
+/// pooled buffer: that finish waited for every earlier tick, and every buffer handed out, touched
+/// or moved since carries the current tick. It still frees stream buffer regions, so once the
+/// pool would pass `ceiling` bytes the request finishes anyway.
+constexpr bool CapShouldFinish(std::uint64_t current, std::uint64_t after_last_finish,
+                               std::uint64_t pooled, std::uint64_t ceiling) {
+    return current != after_last_finish || pooled > ceiling;
+}
+
 struct TaskLayout {
     std::uint64_t payload_bytes, offsets_bytes, offsets_start, args_start, total;
 };

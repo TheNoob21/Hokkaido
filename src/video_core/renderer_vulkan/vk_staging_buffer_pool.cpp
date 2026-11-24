@@ -248,6 +248,7 @@ StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage us
     // Past the cap, wait for the GPU and reuse or free what it is done with.
     // (Download buffers are kept: the copy-back reuses them fence after fence.)
     static constexpr u64 MaxPooledBytes = u64{256} << 20;
+    static constexpr u64 MaxUnfinishedBytes = MaxPooledBytes * 2;
     // scene_memory_cap: games that stream textures would wait for the GPU here all the time.
     if (usage != MemoryUsage::Download && !deferred && Settings::SceneMemoryCapEnabled()) {
         StagingBuffersCache& cache = GetCache(usage);
@@ -256,18 +257,26 @@ StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage us
             pooled += u64{cache[level].entries.size()} << level;
         }
         if (pooled + size > MaxPooledBytes) {
-            const u64 submitted = scheduler.CurrentTick();
-            scheduler.Finish();
-            // Callers can still hold buffers from the recording Finish just submitted. Protect
-            // all caches before the next reuse search or idle-entry erase.
-            for (StagingBuffersCache* held :
-                 {&device_local_cache, &upload_cache, &download_cache}) {
-                for (StagingBuffers& level : *held) {
-                    for (StagingBuffer& entry : level.entries) {
-                        MeshBufferLifetime::RetickAfterFinish(entry.tick, entry.deferred, submitted,
-                                                              scheduler.CurrentTick());
+            // With nothing submitted since the last finish here, another one frees no pooled
+            // buffer, only stream buffer regions: up to twice the cap, stay over it until the
+            // next submission and reuse or free what is idle.
+            if (MeshBufferLifetime::CapShouldFinish(scheduler.CurrentTick(), cap_finish_tick,
+                                                    pooled + size, MaxUnfinishedBytes)) {
+                const u64 submitted = scheduler.CurrentTick();
+                scheduler.Finish();
+                // Callers can still hold buffers from the recording Finish just submitted.
+                // Protect all caches before the next reuse search or idle-entry erase.
+                for (StagingBuffersCache* held :
+                     {&device_local_cache, &upload_cache, &download_cache}) {
+                    for (StagingBuffers& level : *held) {
+                        for (StagingBuffer& entry : level.entries) {
+                            MeshBufferLifetime::RetickAfterFinish(entry.tick, entry.deferred,
+                                                                  submitted,
+                                                                  scheduler.CurrentTick());
+                        }
                     }
                 }
+                cap_finish_tick = scheduler.CurrentTick();
             }
             if (const std::optional<StagingBufferRef> ref =
                     TryGetReservedBuffer(size, usage, deferred)) {
