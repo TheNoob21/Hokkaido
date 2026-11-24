@@ -305,6 +305,9 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
 void RasterizerVulkan::ReadMeshEmulationProbe() {
     const MeshEmulationProbe probe{mesh_probe};
     mesh_probe.pending = false;
+    SCOPE_EXIT {
+        staging_pool.SetMeshHeld(probe.buffer, false);
+    };
     const size_t num_words{probe.data.size() / sizeof(u32)};
     const auto word = [&](u64 index) -> u32 {
         if (index >= num_words) {
@@ -930,13 +933,24 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         staging_pool.SetMeshHeld(ref, true);
         emulation_staging[emulation_staging_count++] = ref;
     };
-    SCOPE_EXIT {
-        for (size_t i = 0; i < emulation_staging_count; ++i) {
-            staging_pool.SetMeshHeld(emulation_staging[i], false);
-        }
-    };
     bool mesh_probe_this_draw{};
     bool task_probe_this_draw{};
+    bool emulation_recorded{};
+    SCOPE_EXIT {
+        for (size_t i = 0; i < emulation_staging_count; ++i) {
+            // A recorded probe draw's output stays held until ReadMeshEmulationProbe reads it,
+            // so no other request takes it and no sweep frees it first.
+            const StagingBufferRef& ref{emulation_staging[i]};
+            if (mesh_probe_this_draw && emulation_recorded &&
+                ref.buffer == mesh_probe.buffer.buffer && ref.index == mesh_probe.buffer.index) {
+                continue;
+            }
+            staging_pool.SetMeshHeld(ref, false);
+        }
+        if (mesh_probe_this_draw && !emulation_recorded) {
+            mesh_probe.pending = false; // nothing was recorded to read back
+        }
+    };
     const auto keep_emulation_buffers = [&] {
         for (size_t i = 0; i < emulation_staging_count; ++i) {
             staging_pool.Touch(emulation_staging[i]);
@@ -1071,6 +1085,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         if (probe_draw && output.mapped_span.size() >= output.offset + bytes) {
             const MeshEmulationSetup& setup{*pipeline->MeshEmulation()};
             mesh_probe = {
+                .buffer = output,
                 .data = output.mapped_span.subspan(output.offset, bytes),
                 .tick = scheduler.CurrentTick(),
                 .frame = render_trace_frame,
@@ -1194,6 +1209,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         draw_func();
     }
     keep_emulation_buffers();
+    emulation_recorded = true;
     submitted = true;
 #ifdef EGLANTINE_STREAMLINE
     constexpr u64 final_vertex = 0x16aff33d999f993fULL;
@@ -3601,6 +3617,10 @@ void RasterizerVulkan::TickFrame() {
             VideoCore::Nx2Debug::FinishGpuRead(read->id,
                                                ReadGpuMemory(spaces, read->gpu_address, read->size));
         }
+    }
+    // Also here, not only at the next emulated draw: its buffer stays held until then.
+    if (mesh_probe.pending && scheduler.IsFree(mesh_probe.tick)) {
+        ReadMeshEmulationProbe();
     }
     if (fast_draw_on) {
         ReportFastDraws();

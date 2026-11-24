@@ -417,6 +417,7 @@ private:
     } mesh_emulation_indirect;
     /// Mesh emulation diagnostics: one draw's output, read back once the GPU has written it.
     struct MeshEmulationProbe {
+        StagingBufferRef buffer{}; ///< held until read
         std::span<const u8> data;
         u64 tick{};
         u64 frame{};
