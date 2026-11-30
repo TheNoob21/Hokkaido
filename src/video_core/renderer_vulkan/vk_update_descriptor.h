@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <variant>
 #include <vector>
@@ -52,7 +53,20 @@ public:
         return use_descriptor_buffer;
     }
 
-    void TickFrame();
+    [[nodiscard]] bool HasRejectedTexelBuffer() const noexcept {
+        return rejected_texel_buffer;
+    }
+
+    void RejectTexelBuffer() {
+        rejected_texel_buffer = true;
+        AddTexelBuffer(VK_NULL_HANDLE);
+    }
+
+    /// Starts the next frame's payload. The frame it reuses (FRAMES_IN_FLIGHT frames ago) must be
+    /// recorded by the scheduler's worker first: its Record lambdas read these entries when the
+    /// worker runs them, and a worker that fell that far behind (a GPU-bound load blocks its
+    /// submits while the recording thread goes on) recorded overwritten descriptors.
+    void TickFrame(Scheduler& scheduler);
     void Acquire(Scheduler& scheduler, size_t required_entries = 0,
                  bool use_descriptor_buffer_ = false);
 
@@ -124,7 +138,9 @@ private:
     const size_t maximum_frame_payload_size;
     const bool supports_descriptor_buffer;
     bool use_descriptor_buffer{false};
+    bool rejected_texel_buffer{};
     size_t frame_index{0};
+    std::array<u64, FRAMES_IN_FLIGHT> frame_end_tick{};
     DescriptorUpdateEntry* payload_cursor = nullptr;
     DescriptorUpdateEntry* payload_start = nullptr;
     const DescriptorUpdateEntry* upload_start = nullptr;

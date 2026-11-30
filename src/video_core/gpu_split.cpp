@@ -173,15 +173,16 @@ void GpuSplit::WaitForSpace(size_t words) {
     }
     Publish();
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
+    const u64 target = write_position + words - RingWords;
     for (u32 spins = 0;; ++spins) {
         consumed_cache = consumed.load(std::memory_order_acquire);
-        if (write_position + words - consumed_cache <= RingWords) {
+        if (consumed_cache >= target) {
             return;
         }
         if (spins < 4096) {
             Pause();
         } else {
-            std::this_thread::yield();
+            SleepForBack(target);
         }
     }
 }
@@ -222,6 +223,12 @@ void GpuSplit::Drain(DrainSite site, bool uses_scheduler) {
                 RequestIdleHook();
                 hook_asked = true;
             }
+            if (spins < 16384) {
+                Pause();
+            } else {
+                SleepForBack(write_position, true);
+            }
+            continue;
         }
         Backoff(spins, write_position);
     }
@@ -301,18 +308,27 @@ void GpuSplit::Backoff(u32 spins, u64 target) {
         }
         backoff_sleep = true;
     }
+    SleepForBack(target);
+}
+
+void GpuSplit::SleepForBack(u64 target, bool wait_for_idle) {
     if (!back_running.load(std::memory_order_acquire)) {
         std::this_thread::yield();
         return;
     }
-    // NotifyFront reads front_waiting, then front_target, after each store of `consumed`; the
-    // front stores both before it reads `consumed` again (all seq_cst): one of them sees the
-    // other. The back bumps front_wake when it stops, after back_running.
+    // NotifyFront reads front_waiting, then front_target, after each store of `consumed` and after
+    // the back goes quiet; the front stores both, takes the wake snapshot and only then reads
+    // `consumed` and back_quiet again (all seq_cst): one of them sees the other. Every sleep
+    // stores its own target, also a ring-space target below an earlier one, so the back's filter
+    // can't hold the wake back. The back bumps front_wake when it stops, after back_running.
+    // Sleep and wake both use the raw futex on front_wake (std::atomic::wait may sleep on another
+    // address and miss the wake), and a sleep ends after at most 100 ms.
     front_target.store(target, std::memory_order_seq_cst);
     front_waiting.store(true, std::memory_order_seq_cst);
     const u32 seen = front_wake.load(std::memory_order_seq_cst);
-    if (consumed.load(std::memory_order_seq_cst) < target &&
-        back_running.load(std::memory_order_seq_cst)) {
+    if (back_running.load(std::memory_order_seq_cst) &&
+        (consumed.load(std::memory_order_seq_cst) < target ||
+         (wait_for_idle && !back_quiet.load(std::memory_order_seq_cst)))) {
         Common::Nx2Wait::Sleep(front_wake, seen);
     }
     front_waiting.store(false, std::memory_order_relaxed);
@@ -514,7 +530,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     if (idle_hook != nullptr) {
                         idle_hook(idle_argument);
                     }
-                    back_quiet.store(true, std::memory_order_release);
+                    back_quiet.store(true, std::memory_order_seq_cst);
+                    NotifyFront();
                 }
                 available = published.load(std::memory_order_acquire);
             }

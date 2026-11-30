@@ -6,6 +6,7 @@ import android.view.Surface;
  * libnxlaunch.so (src/main/cpp/nxlaunch.c), which forwards to the C interface of libnxhost.so (dm/host/android/input_android.h, dm/gfx/vk_android/vk_android.h).
  * Loaded only in the game and selftest processes, and only one game's pair per process: {@link #load} before any other call (each game has its own host,
  * libnxhost_&lt;title ID&gt;.so, with its profile compiled in, and its own shim libnxlaunch_&lt;title ID&gt;.so; the JNI names are the same in each).
+ * With BuildConfig.NX_COMMON (experimental) one libnxhost.so and one libnxlaunch.so serve every game, and libnxprofile_&lt;title ID&gt;.so supplies the profile.
  * Each call does nothing (false, -1) in a host without that entry point.
  */
 final class Native {
@@ -20,8 +21,15 @@ final class Native {
         String why = Profile.missing(titleId, null);
         if (why != null) throw new IllegalStateException(why);
         try {
-            System.loadLibrary("nxhost_" + titleId);
-            System.loadLibrary("nxlaunch_" + titleId);
+            if (BuildConfig.NX_COMMON) {
+                // the common host: libnxhost.so, then the game's profile (its constructor hands the profile to the host), then the shim
+                System.loadLibrary("nxhost");
+                System.loadLibrary("nxprofile_" + titleId);
+                System.loadLibrary("nxlaunch");
+            } else {
+                System.loadLibrary("nxhost_" + titleId);
+                System.loadLibrary("nxlaunch_" + titleId);
+            }
         } catch (UnsatisfiedLinkError e) {
             throw new IllegalStateException("The host of " + titleId + " cannot be loaded: " + e.getMessage());
         }
@@ -102,6 +110,8 @@ final class Native {
 
     /** Frame generation's settings for the next frames (nxhost_framegen_set): on, images per game frame 2..4, target rate (0 = fixed), flow scale % (0 = auto). */
     static native void frameGenSet(boolean on, int multiplier, int targetRate, int flowPct);
+    /** Frame generation's shader set (nxhost_framegen_quality): true quality, false performance; the chain is made again at the next frame. */
+    static native void frameGenQuality(boolean quality);
 
     /** "<state> <reason>": state 0 off, 1 generating, 2 on and not generating, -1 unavailable, -2 not in this host. */
     static native String frameGenStatus();
@@ -178,4 +188,8 @@ final class Native {
     static native int ndsrStatus();
     /** The skipped-work warning (vka_exec.c nxhost_skip_status): "<percent> <causes>" once the replay skipped a large share of the game's draws for causes of the GPU driver or for shaders missing from the pack, "" before or when it is off; SkipNotice reads it */
     static native String skipStatus();
+    /** The compiling-shaders screen (vka_pso.c nxhost_pso_prepare_status): "<taken> <total> <seconds left or -1>" while the host's boot hold runs (DM_VK_PREPARE), "" otherwise or from a host without it; PrepareScreen reads it */
+    static native String prepareStatus();
+    /** Ends the boot hold: the game goes on and the rest of the pipelines are made beside it (vka_pso.c nxhost_pso_prepare_skip; nothing from a host without it) */
+    static native void prepareSkip();
 }

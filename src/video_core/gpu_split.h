@@ -312,13 +312,14 @@ private:
     /// One step of a front wait for the back to consume `target`: spins 150 us from the start of
     /// the wait, then sleeps until the back has consumed `target`.
     void Backoff(u32 spins, u64 target);
-    /// After the back stored `consumed`: wakes a front sleeping in Backoff.
+    void SleepForBack(u64 target, bool wait_for_idle = false);
+    /// After the back published consumption or finished its idle hook.
     void NotifyFront() {
         if (!front_waiting.load(std::memory_order_seq_cst)) {
             return;
         }
         // The sleeping front waits for one position: wake it only once that is reached. It
-        // stores front_target, then front_waiting, then reads `consumed` (Backoff).
+        // stores front_target, then front_waiting, then reads `consumed` (SleepForBack).
         if (consumed.load(std::memory_order_relaxed) <
             front_target.load(std::memory_order_seq_cst)) {
             return;
@@ -393,10 +394,10 @@ private:
     alignas(128) std::atomic<u64> wait_target{~u64{0}};
     alignas(128) std::atomic<bool> back_waiting{};
     std::atomic<u32> wake{};
-    /// The front sleeps in Backoff (#161: instead of yielding).
+    /// The front sleeps in SleepForBack (#161: instead of yielding).
     alignas(128) std::atomic<bool> front_waiting{};
     std::atomic<u32> front_wake{};
-    /// The position a front sleeping in Backoff waits for.
+    /// The position a front sleeping in SleepForBack waits for.
     std::atomic<u64> front_target{};
     std::jthread back_thread;
 };

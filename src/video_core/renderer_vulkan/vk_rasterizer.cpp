@@ -480,6 +480,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     scheduler.WaitWorker();
     scheduler.Finish();
+    buffer_cache_runtime.ClearMultiRangeBuffers();
 }
 
 GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_indirect) {
@@ -3708,8 +3709,8 @@ void RasterizerVulkan::TickFrame() {
     draw_counter = 0;
     pending_native_work = false;
     pipeline_cache.TickFrame();
-    guest_descriptor_queue.TickFrame();
-    compute_pass_descriptor_queue.TickFrame();
+    guest_descriptor_queue.TickFrame(scheduler);
+    compute_pass_descriptor_queue.TickFrame(scheduler);
     descriptor_buffer_ring.TickFrame();
     fence_manager.TickFrame();
     staging_pool.TickFrame();

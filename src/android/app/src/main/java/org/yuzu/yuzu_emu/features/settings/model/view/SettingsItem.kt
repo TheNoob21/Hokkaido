@@ -210,7 +210,7 @@ abstract class SettingsItem(
                     titleId = R.string.frame_limit_slider,
                     descriptionId = R.string.frame_limit_slider_description,
                     min = 1,
-                    max = 400,
+                    max = 1000,
                     units = "%"
                 )
             )
@@ -220,7 +220,7 @@ abstract class SettingsItem(
                     titleId = R.string.turbo_speed_limit,
                     descriptionId = R.string.turbo_speed_limit_description,
                     min = 1,
-                    max = 400,
+                    max = 1000,
                     units = "%"
                 )
             )
@@ -230,7 +230,7 @@ abstract class SettingsItem(
                     titleId = R.string.slow_speed_limit,
                     descriptionId = R.string.slow_speed_limit_description,
                     min = 1,
-                    max = 400,
+                    max = 1000,
                     units = "%"
                 )
             )
@@ -388,6 +388,15 @@ abstract class SettingsItem(
                     descriptionId = R.string.accelerate_astc_description,
                     choicesId = R.array.astcDecodingMethodNames,
                     valuesId = R.array.astcDecodingMethodValues
+                )
+            )
+            put(
+                SingleChoiceSetting(
+                    IntSetting.RENDERER_ASTC_RECOMPRESSION,
+                    titleId = R.string.astc_recompression,
+                    descriptionId = R.string.astc_recompression_description,
+                    choicesId = R.array.astcRecompressionNames,
+                    valuesId = R.array.astcRecompressionValues
                 )
             )
             put(
@@ -981,6 +990,7 @@ abstract class SettingsItem(
                     ByteSetting.AUDIO_VOLUME,
                     titleId = R.string.audio_volume,
                     descriptionId = R.string.audio_volume_description,
+                    max = 200,
                     units = "%"
                 )
             )

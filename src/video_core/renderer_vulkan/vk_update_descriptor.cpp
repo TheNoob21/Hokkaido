@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <variant>
 #include <boost/container/static_vector.hpp>
@@ -12,6 +13,7 @@
 #include "common/assert.h"
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/descriptor_payload_growth.h"
+#include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -32,9 +34,23 @@ UpdateDescriptorQueue::UpdateDescriptorQueue(const Device& device_, size_t frame
 
 UpdateDescriptorQueue::~UpdateDescriptorQueue() = default;
 
-void UpdateDescriptorQueue::TickFrame() {
+void UpdateDescriptorQueue::TickFrame(Scheduler& scheduler) {
+    // The frame ending now: its entries are in chunks up to the tick being recorded.
+    frame_end_tick[frame_index] = scheduler.CurrentTick();
     if (++frame_index >= FRAMES_IN_FLIGHT) {
         frame_index = 0;
+    }
+    const u64 needed = frame_end_tick[frame_index];
+    if (needed != 0 && scheduler.GetMasterSemaphore().QueueSubmittedTick() < needed) {
+        static std::atomic<u64> waits{};
+        const u64 n = waits.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Descriptor payload frame reused before the worker recorded it (tick {} "
+                        "not submitted, {} submitted): waited for the worker ({} so far)",
+                        needed, scheduler.GetMasterSemaphore().QueueSubmittedTick(), n);
+        }
+        scheduler.WaitWorker();
     }
     payload_start = payload.get() + frame_index * frame_payload_size;
     payload_cursor = payload_start;
@@ -44,6 +60,7 @@ void UpdateDescriptorQueue::TickFrame() {
 void UpdateDescriptorQueue::Acquire(Scheduler& scheduler, size_t required_entries,
                                     bool use_descriptor_buffer_) {
     use_descriptor_buffer = supports_descriptor_buffer && use_descriptor_buffer_;
+    rejected_texel_buffer = false;
     static constexpr size_t DEFAULT_REQUIRED_ENTRIES = 0x400;
     const size_t reserve = required_entries > 0 ? required_entries : DEFAULT_REQUIRED_ENTRIES;
     if (reserve > maximum_frame_payload_size) {

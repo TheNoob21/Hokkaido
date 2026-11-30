@@ -277,6 +277,8 @@ private:
     size_t pipelines_since_flush{};
     std::chrono::steady_clock::time_point last_flush{};
     std::atomic<size_t> last_cache_size{};
+    /// Data size of our cache file as last read or written; ~0: none.
+    std::atomic<size_t> saved_cache_size{~size_t{0}};
     std::atomic_bool flush_in_flight{};
 
     /// Requested first when the cache is destroyed, to stop a rewrite of the disk cache: Android

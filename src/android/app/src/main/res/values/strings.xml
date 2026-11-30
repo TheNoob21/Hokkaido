@@ -586,6 +586,11 @@
     <string name="vram_usage_mode_description">Control how aggressively the emulator allocates and frees GPU memory.</string>
     <string name="accelerate_astc">ASTC Decoding Method</string>
     <string name="accelerate_astc_description">Pick how ASTC-compressed textures are decoded for rendering: CPU (slow, safe), GPU (fast, recommended), or CPU Async (no stutters, may cause issues)</string>
+    <string name="astc_recompression">ASTC recompression</string>
+    <string name="astc_recompression_description">On GPUs without ASTC (such as Xclipse), decoded textures are compressed again to save memory. BC3 (default) keeps quality; BC1 uses half the memory of BC3 but loses texture transparency detail; Uncompressed uses four times the memory of BC3. Takes effect at the next game start.</string>
+    <string name="astc_recompression_uncompressed">Uncompressed</string>
+    <string name="astc_recompression_bc1">BC1 (least memory)</string>
+    <string name="astc_recompression_bc3">BC3 (default)</string>
 
     <string name="sync_memory_operations">Sync Memory Operations</string>
     <string name="sync_memory_operations_description">Ensures data consistency between compute and memory operations. This option should fix issues in some games, but may also reduce performance in some cases. Unreal Engine 4 games often see the most significant changes thereof.</string>

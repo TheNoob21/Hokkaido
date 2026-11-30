@@ -11,15 +11,13 @@
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #elif defined(__linux__)
-#include <cstdlib>
-#include <cstring>
-#include <fcntl.h>
 #include <sys/sysinfo.h>
-#include <unistd.h>
 #else
 #include <unistd.h>
 #endif
 #endif
+
+#include <cstdio>
 
 #include "common/memory_detect.h"
 
@@ -73,26 +71,35 @@ const MemoryInfo& GetMemInfo() {
     return mem_info;
 }
 
-std::optional<u64> GetAvailableMemory() {
-#if defined(__linux__)
-    const int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return std::nullopt;
+u64 GetAvailablePhysicalMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX memorystatus;
+    memorystatus.dwLength = sizeof(memorystatus);
+    if (!GlobalMemoryStatusEx(&memorystatus)) {
+        return 0;
     }
-    char text[512];
-    const ssize_t got = read(fd, text, sizeof(text) - 1);
-    close(fd);
-    if (got <= 0) {
-        return std::nullopt;
+    return memorystatus.ullAvailPhys;
+#elif defined(__linux__)
+    if (std::FILE* const meminfo = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long kib{};
+        bool found = false;
+        while (!found && std::fgets(line, sizeof(line), meminfo) != nullptr) {
+            found = std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1;
+        }
+        std::fclose(meminfo);
+        if (found) {
+            return u64{kib} << 10;
+        }
     }
-    text[got] = '\0';
-    const char* const key = std::strstr(text, "MemAvailable:");
-    if (key == nullptr) {
-        return std::nullopt;
+    // No MemAvailable before Linux 3.14: free memory alone, which leaves out the page cache.
+    struct sysinfo info;
+    if (sysinfo(&info) != 0) {
+        return 0;
     }
-    return std::strtoull(key + std::strlen("MemAvailable:"), nullptr, 10) * 1024;
+    return u64{info.freeram} * info.mem_unit;
 #else
-    return std::nullopt;
+    return 0;
 #endif
 }
 

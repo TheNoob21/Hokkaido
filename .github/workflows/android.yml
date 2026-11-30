@@ -37,6 +37,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          # Gradle's Maven downloads: Maven Central answered "missing" for kotlin-stdlib once (android-0.7.1)
+          cache: gradle
+          cache-dependency-path: |
+            src/android/**/*.gradle*
+            src/android/**/gradle-wrapper.properties
 
       - name: Install NDK and CMake
         run: |
@@ -71,6 +76,13 @@ jobs:
           path: ${{ github.workspace }}/.cache/cpm
           key: android-cpm-${{ hashFiles('cpmfile.json', 'externals/cpmfile.json', 'src/**/cpmfile.json') }}
           restore-keys: android-cpm-
+
+      - name: Restore the Banana Native release
+        # The pinned release APK (UPSTREAM.txt); its host reset the download once (android-0.7.1)
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/src/android/banana/build/banana
+          key: android-banana-${{ hashFiles('src/android/banana/UPSTREAM.txt') }}
 
       - name: Build APK
         env:

@@ -87,6 +87,12 @@ TEST_CASE("Yoshi global atomics preserve operations and signed address offsets",
             Set(instruction, 87, 4, operation);
             const auto lowered = LowerToMaxwell(std::array{instruction, Exit});
             INFO(lowered.error);
+            // INC and DEC stay refused: the Maxwell translator turns a U32 ATOM INC/DEC into a
+            // plain load.
+            if (operation == 3 || operation == 4) {
+                REQUIRE_FALSE(lowered);
+                continue;
+            }
             REQUIRE(lowered);
             REQUIRE(lowered.instructions.front() ==
                     (0xed00000000090004ULL | (u64{2} << 8) | (u64{6} << 20) |

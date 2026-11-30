@@ -44,6 +44,11 @@ public:
         return KnownGpuTick() >= tick;
     }
 
+    /// The newest tick vkQueueSubmit took: the worker has run every command recorded up to it.
+    [[nodiscard]] u64 QueueSubmittedTick() const noexcept {
+        return queue_submitted_tick.load(std::memory_order_acquire);
+    }
+
     /// Advance to the logical tick and return the old one
     [[nodiscard]] u64 NextTick() noexcept {
         return current_tick.fetch_add(1, std::memory_order_release);
@@ -86,6 +91,7 @@ private:
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
     std::atomic<u64> wanted_tick{~u64{0}}; ///< Lowest tick a WaitFenceTick sleeps for.
     std::atomic<u32> tick_word{};          ///< Futex word, bumped when wanted_tick is reached.
+    std::atomic<u64> queue_submitted_tick{0}; ///< Newest tick submitted to the queue.
     std::mutex wait_mutex;
     std::mutex free_mutex;
     std::condition_variable_any wait_cv;

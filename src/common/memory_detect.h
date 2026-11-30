@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include <optional>
-
 #include "common/common_types.h"
 
 namespace Common {
@@ -20,11 +18,8 @@ struct MemoryInfo {
  */
 [[nodiscard]] const MemoryInfo& GetMemInfo();
 
-/**
- * Gets the memory the host can still give out without swapping (MemAvailable on Linux and
- * Android). Reads /proc/meminfo on each call: not for every frame.
- * @return The available memory in bytes, or std::nullopt where it is not known
- */
-[[nodiscard]] std::optional<u64> GetAvailableMemory();
+/// Physical memory the system can give out now without swapping, in bytes (Linux and Android:
+/// MemAvailable, which counts reclaimable page cache); 0 when unknown.
+[[nodiscard]] u64 GetAvailablePhysicalMemory();
 
 } // namespace Common

@@ -102,10 +102,28 @@ val extractBananaRelease = tasks.register("extractBananaRelease") {
     outputs.dir(generatedDir)
     doLast {
         val apk = bananaApk.orNull?.let { File(it) } ?: cachedApk.get().asFile.also { file ->
-            if (!file.isFile || sha256(file) != expected) {
+            // A few tries: the release host has reset the connection part way (android-0.7.1's first CI run)
+            var attempt = 0
+            while (!file.isFile || sha256(file) != expected) {
+                attempt++
                 file.parentFile.mkdirs()
-                logger.lifecycle("Downloading $url")
-                URI(url).toURL().openStream().use { input -> file.outputStream().use { input.copyTo(it) } }
+                logger.lifecycle("Downloading $url (attempt $attempt)")
+                val part = File(file.path + ".part")
+                try {
+                    val connection = URI(url).toURL().openConnection().apply {
+                        connectTimeout = 30_000
+                        readTimeout = 120_000
+                    }
+                    connection.getInputStream().use { input -> part.outputStream().use { input.copyTo(it) } }
+                    part.copyTo(file, overwrite = true)
+                } catch (e: java.io.IOException) {
+                    if (attempt >= 5) throw e
+                    logger.warn("Download failed ($e); trying again")
+                    Thread.sleep(attempt * 10_000L)
+                } finally {
+                    part.delete()
+                }
+                if (attempt >= 5 && (!file.isFile || sha256(file) != expected)) break
             }
         }
         val actual = sha256(apk)

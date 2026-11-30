@@ -133,6 +133,18 @@
         <item>2</item>
     </integer-array>
 
+    <string-array name="astcRecompressionNames">
+        <item>@string/astc_recompression_uncompressed</item>
+        <item>@string/astc_recompression_bc1</item>
+        <item>@string/astc_recompression_bc3</item>
+    </string-array>
+
+    <integer-array name="astcRecompressionValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
     <string-array name="rendererNvdecNames">
         <item>@string/nvdec_emulation_none</item>
         <item>@string/nvdec_emulation_cpu</item>

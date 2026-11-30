@@ -76,6 +76,7 @@ Other phones may work, but these are the only devices Hokkaido is tested on so f
 | Donkey Kong Bananza | Banana Native | Prepares and starts. |
 | Fire Emblem: Fortune's Weave | Hokkaido | Playable. Use 0.5x resolution and leave "Present a frame ahead" on Auto. |
 | Orbitals (Global Friends Pass) | Hokkaido | Boots into gameplay. |
+| Fast Fusion | Banana Native (experimental) | Plays well on the S26 with the custom RADV driver (since 0.8.0). Use Game properties › Build all shaders now first, or text and menus show as purple boxes. |
 | Fast Fusion | Hokkaido | Goes into races, but at low frame rates (the game runs in slow motion). |
 
 Only results tested on the phones above are listed here.
@@ -134,6 +135,6 @@ More documentation, inherited from upstream: [build guide](docs/Build.md), [codi
 
 Hokkaido continues the work of [Lichii](https://github.com/zortos293/Lichii) by Zortos and of Eglantine, Eden, yuzu and Sudachi, and their contributors, including Eglantine's original developer Camille LaVey. Lichii artwork by YOB (yobslab).
 
-[Banana Native](https://git.eden-emu.dev/moceure/BananaNative) is by moceure and its contributors (MIT licence), based on [nxnative](https://github.com/seedds/nxnative) by seedds. Its frame generation uses Lossless Scaling's LSFG through Eden's port (GPL-3.0). Original copyright notices and third-party licenses are retained.
+[Banana Native](https://git.eden-emu.dev/moceure/BananaNative) is by moceure and its contributors (MIT licence), led from 30 November 2026 by Wick3dPhant0m, based on [nxnative](https://github.com/seedds/nxnative) by seedds. Its frame generation uses Lossless Scaling's LSFG through Eden's port (GPL-3.0). Original copyright notices and third-party licenses are retained.
 
 See [LICENSE.txt](LICENSE.txt) and the source files for the applicable license terms.
