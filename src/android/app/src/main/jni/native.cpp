@@ -372,6 +372,8 @@ void EmulationSession::ShutdownEmulation() {
     m_is_running = false;
     m_is_paused = false;
     m_stop_requested = false;
+    // A shader cache reload queued by this game must not run for the next one.
+    m_pending_shader_cache_title.reset();
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -442,23 +444,30 @@ void EmulationSession::HaltEmulation() {
 }
 
 void EmulationSession::RunEmulation() {
+    bool stopped_during_boot;
     {
         std::scoped_lock lock(m_mutex);
         m_is_running = !std::exchange(m_stop_requested, false);
+        stopped_during_boot = !m_is_running;
     }
 
-    // Load the disk shader cache.
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-        m_system.Renderer().ReadRasterizer()->LoadDiskResources(
-            m_system.GetApplicationProcessProgramID(), std::stop_token{}, LoadDiskCacheProgress);
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    }
+    // A stop that came in while this game was booting: skip the cache load and never start it.
+    // The loop below then exits at once and the caller shuts the session down.
+    if (!stopped_during_boot) {
+        // Load the disk shader cache.
+        if (Settings::values.use_disk_shader_cache.GetValue()) {
+            LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
+            m_system.Renderer().ReadRasterizer()->LoadDiskResources(
+                m_system.GetApplicationProcessProgramID(), std::stop_token{},
+                LoadDiskCacheProgress);
+            LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
+        }
 
-    void(m_system.Run());
+        void(m_system.Run());
 
-    if (m_system.DebuggerEnabled()) {
-        m_system.InitializeDebugger();
+        if (m_system.DebuggerEnabled()) {
+            m_system.InitializeDebugger();
+        }
     }
 
     while (true) {
