@@ -391,6 +391,8 @@ private:
         u32 copy_size;
         bool was_dirty;
     };
+    /// Upper bound on uploads kept for the next register launch.
+    static constexpr size_t MaxPendingUploads = 4096;
     std::vector<UploadInfo> uploads;
     std::optional<GPUVAddr> indirect_compute{};
 };
