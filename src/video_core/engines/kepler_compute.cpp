@@ -485,14 +485,20 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
                         .was_dirty = upload_dirty};
         // Only the register launch below reads and clears this list. Native (QMD) launches never
         // did, so in Ocarina it grew by one entry per upload for the whole session (768 MiB after
-        // ~90 minutes). When it is full, first keep only the newest upload per target address
-        // (a later upload replaces what the launch reads there), and only then drop the oldest.
+        // ~90 minutes). When it is full, first keep only the newest upload per target address,
+        // plus the newest one that was dirty (the launch picks the last dirty upload, so a later
+        // clean one does not replace it), and only then drop the oldest.
         if (uploads.size() >= MaxPendingUploads) {
             std::unordered_set<GPUVAddr> seen;
+            std::unordered_set<GPUVAddr> seen_dirty;
             std::vector<UploadInfo> kept;
             kept.reserve(uploads.size());
             for (auto it = uploads.rbegin(); it != uploads.rend(); ++it) {
-                if (seen.insert(it->exec_address).second) {
+                bool keep = seen.insert(it->exec_address).second;
+                if (it->was_dirty && seen_dirty.insert(it->exec_address).second) {
+                    keep = true;
+                }
+                if (keep) {
                     kept.push_back(*it);
                 }
             }

@@ -377,7 +377,12 @@ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t o
     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
         return 0;
     }
-    return reference->file->WriteSpan(std::span{data, length});
+    const std::size_t written = reference->file->WriteSpan(std::span{data, length});
+    // Hand the bytes to the OS now. The file stays open in the reference cache and guest flush
+    // and commit calls do nothing, so on Android a process kill (force-stop, low-memory killer)
+    // would otherwise drop whatever is still in the stdio buffer, such as the end of a save.
+    reference->file->Flush();
+    return written;
 }
 
 bool RealVfsFile::Rename(std::string_view name) {
