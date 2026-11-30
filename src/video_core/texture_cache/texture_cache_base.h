@@ -370,11 +370,33 @@ public:
                    const Tegra::Engines::Fermi2D::Surface& src,
                    const Tegra::Engines::Fermi2D::Config& copy);
 
+    /// Finds SGSR2's color (src), scene depth and target (dst) and passes their views to record.
+    /// The color and the target are brought to the same scale, unless full_size_target: the
+    /// target is then kept at full size (KeepFullSize) for SGSR2 to write whole from the color.
     bool OotTemporalImages(const Tegra::Engines::Fermi2D::Surface& dst,
                            const Tegra::Engines::Fermi2D::Surface& src,
                            const Tegra::Engines::Fermi2D::Config& copy,
-                           const Tegra::Texture::TICEntry& depth,
+                           const Tegra::Texture::TICEntry& depth, bool full_size_target,
                            const std::function<bool(ImageView&, ImageView&, ImageView&)>& record);
+
+    /// Frames a full-size mark lasts without being renewed.
+    static constexpr u64 FULL_SIZE_FRAMES = 120;
+
+    /// Two images are kept at full size while SGSR2 upscales: the one it writes and the one the
+    /// game presents. Each is renewed by its writer every frame and lapses on its own
+    /// FULL_SIZE_FRAMES frames later, so a stretch of frames without the upscaler returns both
+    /// to the usual rule. While marked, ImageCanRescale refuses the image, so a framebuffer
+    /// holding it scales all its attachments down. A scaled image is scaled down now (keeping
+    /// its contents unless ignore_contents) and its scaled copy freed. False, with any mark
+    /// released, while the image has aliases: copies keep them at its scale, so the usual rule
+    /// stays and the next frame checks again.
+    bool KeepFullSize(ImageId image_id, bool ignore_contents);
+
+    /// Ends an image's full-size mark now: it follows the usual rule from its next use.
+    void ReleaseFullSize(ImageId image_id);
+
+    /// Ends every full-size mark now.
+    void ReleaseFullSize();
 
     /// Stand-in for a DLSS evaluation: temporal upscale of src into dst (see the runtime's
     /// TemporalUpscale). False when unsupported; the caller retains its native dispatch.
@@ -606,7 +628,12 @@ private:
     bool ImageCanRescale(ImageBase& image);
     void InvalidateScale(Image& image);
     bool ScaleUp(Image& image);
-    bool ScaleDown(Image& image);
+    bool ScaleDown(Image& image, bool ignore = false);
+
+    /// The image holds a full-size mark (KeepFullSize).
+    [[nodiscard]] bool KeepsFullSize(const ImageBase& image) const noexcept {
+        return image.full_size_until > frame_tick;
+    }
     u64 GetScaledImageSizeBytes(const ImageBase& image);
 
     /// The device memory an image counts for in total_used_memory between two driver readings:
@@ -764,6 +791,8 @@ private:
 
     u64 modification_tick = 0;
     u64 frame_tick = 0;
+    /// Images marked by KeepFullSize, until the mark is released or lapses.
+    std::vector<ImageId> full_size_images;
     /// When each recent frame ended (index frame_tick % size), for the collector's age floor in
     /// wall time (GcMinAge).
     std::array<std::chrono::steady_clock::time_point, 512> gc_frame_end_times{};

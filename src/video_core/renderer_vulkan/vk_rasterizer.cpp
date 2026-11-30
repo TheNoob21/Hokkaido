@@ -1835,7 +1835,7 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
         }
         std::scoped_lock lock{texture_cache.mutex};
         const bool recorded = texture_cache.OotTemporalImages(
-            dst, src, config, descriptor,
+            dst, src, config, descriptor, false,
             [&](ImageView& color_view, ImageView& depth_view, ImageView& target) {
                 using VideoCore::Surface::PixelFormat;
                 if (color_view.format != PixelFormat::B10G11R11_FLOAT ||

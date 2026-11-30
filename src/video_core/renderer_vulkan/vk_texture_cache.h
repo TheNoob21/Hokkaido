@@ -607,6 +607,10 @@ public:
 
     bool ScaleDown(bool ignore = false);
 
+    /// Frees the scaled copy of an image that is not scaled now (a scale up makes it again).
+    /// False when there was none.
+    bool FreeScaledCopy();
+
     u64 allocation_tick;
 
     friend class BlockLinearUnswizzle3DPass;

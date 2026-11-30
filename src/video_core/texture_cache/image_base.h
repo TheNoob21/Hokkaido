@@ -132,6 +132,8 @@ struct ImageBase {
     /// Set through SetModificationTick.
     u64 modification_tick = 0;
     u64 oot_temporal_tick = 0; ///< Last SGSR2 submission using this object.
+    /// Kept at full size while the texture cache's frame tick is below this (KeepFullSize).
+    u64 full_size_until = 0;
     /// At least the newest modification_tick among aliased_images (raised when an alias's tick is
     /// set or an alias is added): SynchronizeAliases has nothing to do while it is not newer.
     u64 newest_alias_tick = 0;

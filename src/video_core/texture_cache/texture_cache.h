@@ -655,6 +655,11 @@ void TextureCache<P>::TickFrame() {
         }
         TrimReturningImages();
     }
+    for (size_t index = full_size_images.size(); index-- > 0;) {
+        if (!KeepsFullSize(slot_images[full_size_images[index]])) {
+            ReleaseFullSize(full_size_images[index]);
+        }
+    }
     while (!evicted_order.empty() &&
            frame_tick - evicted_order.front().second > ReturningImageAge) {
         const auto& [key, frame] = evicted_order.front();
@@ -1943,6 +1948,18 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
         is_src_rescaled = True(src_image.flags & ImageFlagBits::Rescaled);
         is_dst_rescaled = True(dst_image.flags & ImageFlagBits::Rescaled);
     }
+    // A copy from a scaled image into one kept at full size (KeepFullSize) is a stretch, such as
+    // the copy that stands in for a failed SGSR2 frame, from the scaled scene into its full-size
+    // output: point sampling would make it blocky. The images are found as before.
+    auto filter = copy.filter;
+    if (is_src_rescaled && !is_dst_rescaled && KeepsFullSize(dst_image) &&
+        filter == Tegra::Engines::Fermi2D::Filter::Point &&
+        GetFormatType(src_image.info.format) == SurfaceType::ColorTexture &&
+        GetFormatType(dst_image.info.format) == SurfaceType::ColorTexture &&
+        !VideoCore::Surface::IsPixelFormatInteger(src_image.info.format) &&
+        !VideoCore::Surface::IsPixelFormatInteger(dst_image.info.format)) {
+        filter = Tegra::Engines::Fermi2D::Filter::Bilinear;
+    }
     const auto& resolution = Settings::values.resolution_info;
     const auto scale_region = [&](Region2D& region) {
         region.start.x = resolution.ScaleUp(region.start.x);
@@ -1983,14 +2000,14 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
     if constexpr (FRAMEBUFFER_BLITS) {
         // OpenGL blits from framebuffers, not images
         Framebuffer* const src_framebuffer = &slot_framebuffers[src_framebuffer_id];
-        runtime.BlitFramebuffer(dst_framebuffer, src_framebuffer, dst_region, src_region,
-                                copy.filter, copy.operation);
+        runtime.BlitFramebuffer(dst_framebuffer, src_framebuffer, dst_region, src_region, filter,
+                                copy.operation);
     } else {
         // Vulkan can blit images, but it lacks format reinterpretations
         // Provide a framebuffer in case it's necessary
         ImageView& dst_view = slot_image_views[dst_view_id];
         ImageView& src_view = slot_image_views[src_view_id];
-        runtime.BlitImage(dst_framebuffer, dst_view, src_view, dst_region, src_region, copy.filter,
+        runtime.BlitImage(dst_framebuffer, dst_view, src_view, dst_region, src_region, filter,
                           copy.operation);
     }
     return true;
@@ -2000,7 +2017,7 @@ template <class P>
 bool TextureCache<P>::OotTemporalImages(
     const Tegra::Engines::Fermi2D::Surface& dst, const Tegra::Engines::Fermi2D::Surface& src,
     const Tegra::Engines::Fermi2D::Config& copy, const Tegra::Texture::TICEntry& depth,
-    const std::function<bool(ImageView&, ImageView&, ImageView&)>& record) {
+    bool full_size_target, const std::function<bool(ImageView&, ImageView&, ImageView&)>& record) {
     const auto pair = GetBlitImages(dst, src, copy);
     if (!pair)
         return false;
@@ -2017,17 +2034,21 @@ bool TextureCache<P>::OotTemporalImages(
     const auto rescaled = [&](ImageId id) {
         return True(slot_images[id].flags & ImageFlagBits::Rescaled);
     };
-    // The color and the target are scaled up together, as the No sharpening copy (BlitImage) does.
+    // The color and the target are scaled up together, as the No sharpening copy (BlitImage) does,
+    // unless the target is kept at full size: SGSR2 then writes all of it, so its contents go.
     // The depth keeps its scale: SGSR2 copies it to the render resolution when it differs, and
     // changing it here re-created its views and framebuffers whenever a later use scaled it back.
-    if (rescaled(src_id) != rescaled(dst_id)) {
-        for (ImageId id : {src_id, dst_id}) {
-            if (!rescaled(id) && ImageCanRescale(slot_images[id]))
-                ScaleUp(slot_images[id]);
+    if (!full_size_target || !KeepFullSize(dst_id, true)) {
+        ReleaseFullSize(dst_id);
+        if (rescaled(src_id) != rescaled(dst_id)) {
+            for (ImageId id : {src_id, dst_id}) {
+                if (!rescaled(id) && ImageCanRescale(slot_images[id]))
+                    ScaleUp(slot_images[id]);
+            }
         }
+        if (rescaled(src_id) != rescaled(dst_id))
+            return false;
     }
-    if (rescaled(src_id) != rescaled(dst_id))
-        return false;
     for (ImageId id : {src_id, dst_id, depth_id}) {
         const auto& info = slot_images[id].info;
         if (info.num_samples != 1 || info.size.width != src.width ||
@@ -2273,7 +2294,9 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
         if (image.cpu_addr != cpu_addr) {
             continue;
         }
-        if (image.image_view_ids.empty()) {
+        // An image kept at full size has none right after it was scaled down (every view of it
+        // went with the scale change); its view is made below, as for any other.
+        if (image.image_view_ids.empty() && !KeepsFullSize(image)) {
             continue;
         }
         if (!VideoCore::Surface::IsViewCompatible(image.info.format, view_format, false, true)) {
@@ -3172,7 +3195,7 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
 
 template <class P>
 bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
-    if (!image.info.rescaleable) {
+    if (!image.info.rescaleable || KeepsFullSize(image)) {
         return false;
     }
     if (Settings::values.resolution_info.downscale && !image.info.downscaleable) {
@@ -3471,13 +3494,65 @@ bool TextureCache<P>::ScaleUp(Image& image) {
 }
 
 template <class P>
-bool TextureCache<P>::ScaleDown(Image& image) {
-    const bool rescaled = image.ScaleDown();
+bool TextureCache<P>::ScaleDown(Image& image, bool ignore) {
+    const bool rescaled = image.ScaleDown(ignore);
     if (!rescaled) {
         return false;
     }
     InvalidateScale(image);
     return true;
+}
+
+template <class P>
+bool TextureCache<P>::KeepFullSize(ImageId image_id, bool ignore_contents) {
+    Image& image = slot_images[image_id];
+    if (!image.aliased_images.empty()) {
+        ReleaseFullSize(image_id);
+        return false;
+    }
+    if (std::ranges::find(full_size_images, image_id) == full_size_images.end()) {
+        full_size_images.push_back(image_id);
+    }
+    image.full_size_until = frame_tick + FULL_SIZE_FRAMES;
+    if (True(image.flags & ImageFlagBits::Rescaled) && !ScaleDown(image, ignore_contents)) {
+        ReleaseFullSize(image_id);
+        return false;
+    }
+    // Nothing scales it up while it is kept: its scaled copy is freed, and made again if it is
+    // scaled after the mark ends.
+    if constexpr (requires { image.FreeScaledCopy(); }) {
+        if (image.HasScaled()) {
+            const u64 bytes = GetScaledImageSizeBytes(image);
+            if (image.FreeScaledCopy()) {
+                total_used_memory -= (std::min)(total_used_memory, bytes);
+            }
+        }
+    }
+    return true;
+}
+
+template <class P>
+void TextureCache<P>::ReleaseFullSize(ImageId image_id) {
+    const auto it = std::ranges::find(full_size_images, image_id);
+    if (it == full_size_images.end()) {
+        return;
+    }
+    full_size_images.erase(it);
+    ImageBase& image = slot_images[image_id];
+    image.full_size_until = 0;
+    // A yes to "can it be scaled" is kept, without looking at aliases again. Aliases that came
+    // while the image was kept are checked before it is scaled, and they check it again.
+    image.flags &= ~ImageFlagBits::IsRescalable;
+    for (const AliasedImage& alias : image.aliased_images) {
+        slot_images[alias.id].flags &= ~ImageFlagBits::IsRescalable;
+    }
+}
+
+template <class P>
+void TextureCache<P>::ReleaseFullSize() {
+    while (!full_size_images.empty()) {
+        ReleaseFullSize(full_size_images.back());
+    }
 }
 
 template <class P>
@@ -4661,6 +4736,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         }
     }
     ++images_deleted;
+    std::erase(full_size_images, image_id);
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
     // Drop every decode still queued for it, whatever IsDecoding says: an image re-decoded while
     // a decode was in flight has two, and the first to finish clears the flag. A decode left

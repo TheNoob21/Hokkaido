@@ -4408,6 +4408,31 @@ bool Image::ScaleDown(bool ignore) {
     return true;
 }
 
+bool Image::FreeScaledCopy() {
+    if (!scaled_image || True(flags & ImageFlagBits::Rescaled)) {
+        return false;
+    }
+    if (ENABLE_MSAA_RESOLVE_CONSUME) {
+        runtime->EraseResolveShadow(*scaled_image);
+    }
+    // Recorded commands can still read it (a scale down just copied from it), and the scale
+    // helper's cached views and framebuffers can be on it: they go together after the GPU is done.
+    TextureCacheRuntime::DeferredImageFree freed{.image = std::move(scaled_image)};
+    freed.views = {std::move(scale_view), std::move(normal_view)};
+    std::optional<Framebuffer>* const framebuffers[] = {&scale_framebuffer, &normal_framebuffer};
+    for (size_t index = 0; index < freed.framebuffers.size(); ++index) {
+        if (*framebuffers[index]) {
+            freed.framebuffers[index] =
+                std::make_unique<Framebuffer>(std::move(**framebuffers[index]));
+            framebuffers[index]->reset();
+        }
+    }
+    runtime->DeferImageFree(std::move(freed));
+    scaled_image = vk::Image{};
+    has_scaled = false;
+    return true;
+}
+
 bool Image::BlitScaleHelper(bool scale_up) {
     using namespace VideoCommon;
     static constexpr auto BLIT_OPERATION = Tegra::Engines::Fermi2D::Operation::SrcCopy;
