@@ -498,8 +498,9 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
             }
             std::reverse(kept.begin(), kept.end());
             uploads = std::move(kept);
-            if (uploads.size() >= MaxPendingUploads) {
-                uploads.erase(uploads.begin(), uploads.begin() + MaxPendingUploads / 2);
+            // Leave room so this does not run again on every upload when few entries repeat.
+            if (uploads.size() > MaxPendingUploads * 3 / 4) {
+                uploads.erase(uploads.begin(), uploads.end() - MaxPendingUploads / 2);
             }
         }
         uploads.push_back(info);
