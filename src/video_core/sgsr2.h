@@ -13,11 +13,21 @@
 // filter. In a game with a motion and depth provider (the Vulkan renderer has one for Ocarina of
 // Time) it replaces the game's anti-aliasing inside the frame, at the render resolution, and the
 // window is scaled with SGSR1 EdgeDir (present.h). Other games get SGSR1 EdgeDir alone.
+//
+// With oot_sgsr2_upscale on and the resolution scaled below 1x, SGSR2 in Ocarina of Time writes
+// the game's output at full size instead (FullSizeRefusal): the scene stays at the render
+// resolution, the output and the image the game presents are kept at full size, and the presenter
+// shows that image without scaling it again when it covers the screen (CoversScreen).
 namespace VideoCommon::Sgsr2 {
 
 /// SGSR2 is the selected window adapting filter.
 inline bool Selected() {
     return Settings::values.scaling_filter.GetValue() == Settings::ScalingFilter::Sgsr2;
+}
+
+/// SGSR2 is selected and asked to write Ocarina of Time's output at full size.
+inline bool UpscaleSelected() {
+    return Selected() && Settings::values.oot_sgsr2_upscale.GetValue();
 }
 
 /// Where one of a frame's inputs came from.
@@ -106,6 +116,28 @@ inline bool SupportedOutput(std::array<unsigned, 2> render, std::array<unsigned,
             return false;
     }
     return true;
+}
+
+/// Why SGSR2, asked to, can't write the output at its full size from the scene at the render
+/// resolution, or null when it can: the render resolution must be below the full size, SGSR2 must
+/// be able to write the full size from it (SupportedOutput), and the full size must fit the screen
+/// area of the window. A larger output (a docked one on a phone's screen) stays at the render
+/// resolution.
+inline const char* FullSizeRefusal(std::array<unsigned, 2> render, std::array<unsigned, 2> full,
+                                   std::array<unsigned, 2> screen) {
+    if (render == full)
+        return "the render resolution is the full size";
+    if (!SupportedOutput(render, full))
+        return "the full size is not 1x to 2x the render resolution";
+    if (full[0] > screen[0] || full[1] > screen[1])
+        return "the full size is larger than the screen";
+    return nullptr;
+}
+
+/// A full-size output is shown as it is, without the window adapting filter, when its crop is at
+/// least the screen area of the window (a known one): no filter has anything left to upscale.
+inline bool CoversScreen(std::array<unsigned, 2> crop, std::array<unsigned, 2> screen) {
+    return screen[0] && screen[1] && crop[0] >= screen[0] && crop[1] >= screen[1];
 }
 
 /// Why the history can't continue into this frame, judged from where the frames came from: a

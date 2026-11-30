@@ -82,6 +82,8 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
 
+#include "core/frontend/emu_window.h"
+
 namespace Vulkan {
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
@@ -458,7 +460,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                                    Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                    const Device& device_, MemoryAllocator& memory_allocator_,
                                    StateTracker& state_tracker_, Scheduler& scheduler_)
-    : gpu{gpu_}, device_memory{device_memory_}, device{device_},
+    : emu_window{emu_window_}, gpu{gpu_}, device_memory{device_memory_}, device{device_},
       memory_allocator{memory_allocator_}, state_tracker{state_tracker_}, scheduler{scheduler_},
       staging_pool(device, memory_allocator, scheduler), descriptor_pool(device, scheduler),
       guest_descriptor_queue(device, UpdateDescriptorQueue::GUEST_FRAME_PAYLOAD_SIZE,
@@ -1757,8 +1759,9 @@ void RasterizerVulkan::OotSgsr2Fallback(const char* reason) {
 }
 
 void RasterizerVulkan::LogOotSgsr2Association(const char* reason) {
-    // Each outcome is logged once per session: the first frame SGSR2 records, and the first frame
-    // each reason sends to the No sharpening copy. Nothing more once the failure latch is set.
+    // Each outcome is logged once per session: the first frame SGSR2 records at the render
+    // resolution, the first it writes at full size, and the first frame each reason sends to the
+    // No sharpening copy. Nothing more once the failure latch is set.
     if (oot_sgsr_failures.latched ||
         std::ranges::find(oot_sgsr_logged_reasons, std::string_view{reason}) !=
             oot_sgsr_logged_reasons.end()) {
@@ -1768,10 +1771,18 @@ void RasterizerVulkan::LogOotSgsr2Association(const char* reason) {
     if (std::string_view{reason} == "none") {
         LOG_INFO(Render_Vulkan, "Ocarina SGSR2 active at {}x{}", oot_sgsr_host_extent[0],
                  oot_sgsr_host_extent[1]);
+    } else if (std::string_view{reason} == "full size") {
+        LOG_INFO(Render_Vulkan, "Ocarina SGSR2 active at {}x{} -> {}x{}", oot_sgsr_host_extent[0],
+                 oot_sgsr_host_extent[1], oot_sgsr_output_extent[0], oot_sgsr_output_extent[1]);
     } else {
         LOG_INFO(Render_Vulkan, "Ocarina SGSR2 not used for a frame, No sharpening instead: {}",
                  reason);
     }
+}
+
+std::array<unsigned, 2> RasterizerVulkan::WindowScreenSize() const {
+    const Layout::FramebufferLayout layout = emu_window.GetFramebufferLayout();
+    return {layout.screen.GetWidth(), layout.screen.GetHeight()};
 }
 
 bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface& src,
@@ -1786,6 +1797,15 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
         return false;
     };
     oot_sgsr_host_extent = {};
+    // Turning the full-size output on or off starts a new history.
+    if (const bool selected = UpscaleSelected(); selected != oot_upscale_was_selected) {
+        oot_upscale_was_selected = selected;
+        oot_full_size_refusal = nullptr;
+        oot_presented_refusals = 0;
+        oot_presented_refused_until = 0;
+        if (sgsr2)
+            sgsr2->Reset(ResetReason::SettingChange);
+    }
     if (oot_sgsr_failures.latched)
         return fail("Vulkan failure latch", ResetReason::VulkanFailure);
     const Stamp output{render_trace_frame, gpu_memory, {dst.width, dst.height}, true};
@@ -1826,6 +1846,38 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
                                   FEATURES | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
                                   FormatType::Optimal))
         return fail("unsupported SGSR2 image formats");
+    // Asked to, SGSR2 writes the output at full size from the scaled scene, when the full size fits
+    // the screen (handheld). Otherwise the output is scaled with the scene, as before.
+    const char* full_size_refusal = nullptr;
+    if (UpscaleSelected()) {
+        const auto& scaling = Settings::values.resolution_info;
+        full_size_refusal =
+            FullSizeRefusal({scaling.ScaleUp(src.width), scaling.ScaleUp(src.height)},
+                            {dst.width, dst.height}, WindowScreenSize());
+        // A presented image that can't be kept at full size would get the full-size output
+        // squeezed into its scaled size: SGSR2 writes at the render resolution until the retry.
+        if (!full_size_refusal && render_trace_frame < oot_presented_refused_until)
+            full_size_refusal = OOT_PRESENTED_REFUSAL;
+        if (full_size_refusal != oot_full_size_refusal) {
+            oot_full_size_refusal = full_size_refusal;
+            if (full_size_refusal) {
+                // The retries come every OOT_PRESENTED_RETRY_FRAMES frames: that reason is logged
+                // once per session, like the outcomes of LogOotSgsr2Association.
+                const std::string_view reason{full_size_refusal};
+                const bool retry = reason == OOT_PRESENTED_REFUSAL &&
+                                   std::ranges::find(oot_sgsr_logged_reasons, reason) !=
+                                       oot_sgsr_logged_reasons.end();
+                if (!retry) {
+                    if (reason == OOT_PRESENTED_REFUSAL)
+                        oot_sgsr_logged_reasons.emplace_back(reason);
+                    LOG_INFO(Render_Vulkan,
+                             "Ocarina SGSR2 output kept at the render resolution: {}", reason);
+                }
+            }
+        }
+    }
+    const bool full_size = UpscaleSelected() && !full_size_refusal;
+    bool upscaled = false;
     const char* failure = "unavailable or differently scaled temporal images";
     try {
         OcarinaActorMesh mesh{};
@@ -1835,7 +1887,7 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
         }
         std::scoped_lock lock{texture_cache.mutex};
         const bool recorded = texture_cache.OotTemporalImages(
-            dst, src, config, descriptor, false,
+            dst, src, config, descriptor, full_size,
             [&](ImageView& color_view, ImageView& depth_view, ImageView& target) {
                 using VideoCore::Surface::PixelFormat;
                 if (color_view.format != PixelFormat::B10G11R11_FLOAT ||
@@ -1872,11 +1924,15 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
                 const VkExtent2D depth_extent{
                     depth_view.IsRescaled() ? resolution.ScaleUp(src.width) : src.width,
                     depth_view.IsRescaled() ? resolution.ScaleUp(src.height) : src.height};
-                // The target's own size: the render resolution while it is scaled like the color.
+                // The target's own size: the render resolution while it is scaled like the color,
+                // the full size while it is kept at full size.
                 const VkExtent2D output_extent{
                     target.IsRescaled() ? resolution.ScaleUp(dst.width) : dst.width,
                     target.IsRescaled() ? resolution.ScaleUp(dst.height) : dst.height};
                 oot_sgsr_host_extent = {extent.width, extent.height};
+                oot_sgsr_output_extent = {output_extent.width, output_extent.height};
+                upscaled =
+                    output_extent.width > extent.width || output_extent.height > extent.height;
                 const auto color_handle = color_view.Handle(Shader::TextureType::Color2D);
                 const auto target_handle = target.StorageView(Shader::TextureType::Color2D,
                                                               Shader::ImageFormat::Typeless, false);
@@ -1913,11 +1969,19 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
                     failure = sgsr2->FailureReason();
                 return ok;
             });
+        // An output kept at the render resolution, selected or not (its target refused the full
+        // size), ends the full-size marks (the presented image's too), so the frame's images
+        // follow the usual rule again. A failed frame keeps them: its fallback copy fills the
+        // full-size output, and the marks lapse if failures go on.
+        if (!full_size || (recorded && !upscaled))
+            texture_cache.ReleaseFullSize();
         if (!recorded)
             return fail(failure);
         oot_sgsr_failures.OnSuccess();
         oot_sgsr_reset = sgsr2->LastResetReason();
-        LogOotSgsr2Association("none");
+        if (upscaled)
+            oot_upscaled_frame = render_trace_frame;
+        LogOotSgsr2Association(upscaled ? "full size" : "none");
         return true;
     } catch (const vk::Exception& error) {
         LOG_WARNING(Render_Vulkan, "Ocarina SGSR2 unavailable: {}", error.what());
@@ -3826,6 +3890,10 @@ void RasterizerVulkan::TickFrame() {
     staging_pool.TickFrame();
     {
         std::scoped_lock lock{texture_cache.mutex};
+        // Turned off (or SGSR2 deselected), the full-size output ends its marks at once: the
+        // presented image would otherwise stay at full size while the output is scaled again.
+        if (!VideoCommon::Sgsr2::UpscaleSelected())
+            texture_cache.ReleaseFullSize();
         texture_cache.TickFrame();
     }
     {
@@ -3974,8 +4042,32 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
         return {};
     }
     std::scoped_lock lock{texture_cache.mutex};
-    const auto [image_view, scaled] =
-        texture_cache.TryFindFramebufferImageView(config, framebuffer_addr);
+    auto [image_view, scaled] = texture_cache.TryFindFramebufferImageView(config, framebuffer_addr);
+    // While SGSR2 writes the output at full size, the image the game presents is kept at full
+    // size as well, renewed here every frame (TextureCache::KeepFullSize). A scaled one is scaled
+    // down now with its contents: this frame is shown stretched, the next ones are drawn at full
+    // size. Only the game's own layer is the one the output was drawn into, not an applet's.
+    bool full_size_output = false;
+    const bool game_layer =
+        (config.layer_stack_mask &
+         Service::Nvnflinger::LayerStackBit(Service::Nvnflinger::LayerStackId::Recording)) != 0;
+    if (image_view && game_layer && VideoCommon::Sgsr2::UpscaleSelected() && oot_upscaled_frame &&
+        render_trace_frame <= *oot_upscaled_frame + 1) {
+        if (texture_cache.KeepFullSize(image_view->image_id, false)) {
+            oot_presented_refusals = 0;
+            if (scaled) {
+                // Scaling it down removed its views; the lookup makes one again.
+                std::tie(image_view, scaled) =
+                    texture_cache.TryFindFramebufferImageView(config, framebuffer_addr);
+            }
+            full_size_output = image_view && !scaled;
+        } else if (++oot_presented_refusals >= OOT_PRESENTED_REFUSALS) {
+            // Refused again and again: the next frames write the output at the render
+            // resolution, and the full size is tried again later.
+            oot_presented_refusals = 0;
+            oot_presented_refused_until = render_trace_frame + OOT_PRESENTED_RETRY_FRAMES;
+        }
+    }
     static u32 display_trace_count{};
     static const bool frame_capture = std::getenv("EDEN_NATIVE_FRAME_CAPTURE") != nullptr;
     if (frame_capture && display_trace_count++ < 64) {
@@ -4002,6 +4094,15 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     info.height = image_view->size.height;
     info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
     info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
+    // A full-size output that covers the screen is shown as it is: the window adapting filter
+    // (SGSR1 EdgeDir with SGSR2) has nothing left to upscale, and FXAA or SMAA would only blur it.
+    if (full_size_output) {
+        const auto& crop = config.crop_rect;
+        const std::array<unsigned, 2> crop_size{
+            crop.IsEmpty() ? config.width : static_cast<unsigned>(crop.GetWidth()),
+            crop.IsEmpty() ? config.height : static_cast<unsigned>(crop.GetHeight())};
+        info.already_upscaled = VideoCommon::Sgsr2::CoversScreen(crop_size, WindowScreenSize());
+    }
 #ifdef EGLANTINE_STREAMLINE
     info.anti_aliased = oot_dlss_frame == render_trace_frame && !oot_live_dlss->EvaluationFailed();
     if (oot_4k_scene_frame == render_trace_frame && info.image &&

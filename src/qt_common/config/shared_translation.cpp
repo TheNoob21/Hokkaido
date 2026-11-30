@@ -182,6 +182,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "network, which sharpens heavily.\nNo sharpening: the image as the game renders it, "
               "without the network (faster; pairs well with a higher resolution). Has no effect while "
               "NVIDIA DLSS is on.\nTakes effect when the game starts."));
+    INSERT(Settings, oot_sgsr2_upscale, tr("Ocarina of Time SGSR 2 upscaling"),
+           tr("The Legend of Zelda: Ocarina of Time only, with the Snapdragon GSR 2 window "
+              "adapting filter and a resolution below 1x.\nSGSR 2 builds the game's full-size "
+              "image from the smaller scene, instead of the filter stretching the smaller image "
+              "to the window. The HUD is drawn at full size too. Uses more memory and a little "
+              "more GPU time.\nOnly when the full-size image fits the window."));
     INSERT(Settings, post_shader_chain, QString(), QString());
     INSERT(Settings, post_shader_preset, QString(), QString());
     INSERT(Settings, post_shader_enabled, tr("Enable post-processing effects"),

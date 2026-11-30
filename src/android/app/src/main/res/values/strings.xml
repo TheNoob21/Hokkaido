@@ -1217,6 +1217,8 @@
     <string name="oot_anti_aliasing_description">No sharpening skips the game\'s anti-aliasing network, which is slow on phones, and shows the image without its strong sharpening. The Snapdragon GSR 2 window adapting filter replaces both.</string>
     <string name="oot_anti_aliasing_game">Game</string>
     <string name="oot_anti_aliasing_no_sharpening">No sharpening</string>
+    <string name="oot_sgsr2_upscale">Ocarina of Time SGSR 2 upscaling</string>
+    <string name="oot_sgsr2_upscale_description">With the Snapdragon GSR 2 window adapting filter and a resolution below 1x, SGSR 2 builds the game\'s full-size image from the smaller scene, instead of the filter stretching the smaller image to the screen. The HUD is drawn at full size too. Uses more memory and a little more GPU time. Only when the full-size image fits the screen (handheld).</string>
     <string name="scene_memory_cap">Limit memory during scene loads</string>
     <string name="scene_memory_cap_description">Keeps at most 256 MB of upload buffers while a scene loads and frees large ones every frame. Helps games that get closed for low memory, but slows games that stream textures. Auto: Ocarina of Time only.</string>
 

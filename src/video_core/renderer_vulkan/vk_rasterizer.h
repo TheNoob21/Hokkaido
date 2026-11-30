@@ -290,6 +290,10 @@ private:
     /// Records the uniform and storage buffers of the current draw or dispatch for the frame dump.
     bool FrameDumpBuffers(bool compute, std::span<const u64> shader_hashes);
 
+    /// The screen area of the window, in pixels.
+    std::array<unsigned, 2> WindowScreenSize() const;
+
+    Core::Frontend::EmuWindow& emu_window;
     Tegra::GPU& gpu;
     Tegra::MaxwellDeviceMemoryManager& device_memory;
 
@@ -332,6 +336,21 @@ private:
     const Tegra::MemoryManager* oot_sgsr_depth_channel{};
     float oot_horizontal_fov{};
     std::array<u32, 2> oot_sgsr_host_extent{};
+    std::array<u32, 2> oot_sgsr_output_extent{};
+    /// The last frame whose output SGSR2 wrote at full size from a smaller scene.
+    std::optional<u64> oot_upscaled_frame;
+    const char* oot_full_size_refusal{}; ///< Last logged reason for an output kept small
+    /// Why the output stays small while the presented image can't be kept at full size.
+    static constexpr const char* OOT_PRESENTED_REFUSAL =
+        "the presented image can't be kept at full size";
+    /// Refused displays in a row of the image the game presents (an alias of it, for one).
+    u32 oot_presented_refusals{};
+    /// Until this frame the output stays at the render resolution: the presented image was
+    /// refused, and the full size is tried again after OOT_PRESENTED_RETRY_FRAMES frames.
+    u64 oot_presented_refused_until{};
+    static constexpr u32 OOT_PRESENTED_REFUSALS = 3;
+    static constexpr u64 OOT_PRESENTED_RETRY_FRAMES = 120;
+    bool oot_upscale_was_selected{};
     std::vector<std::string_view> oot_sgsr_logged_reasons; ///< outcomes already logged
     VideoCommon::Sgsr2::FailureLatch oot_sgsr_failures;
     VideoCommon::Sgsr2::ResetReason oot_sgsr_reset{VideoCommon::Sgsr2::ResetReason::FirstUse};

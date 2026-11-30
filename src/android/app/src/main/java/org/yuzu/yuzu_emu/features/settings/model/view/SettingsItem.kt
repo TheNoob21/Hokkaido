@@ -819,6 +819,13 @@ abstract class SettingsItem(
             )
             put(
                 SwitchSetting(
+                    BooleanSetting.OOT_SGSR2_UPSCALE,
+                    titleId = R.string.oot_sgsr2_upscale,
+                    descriptionId = R.string.oot_sgsr2_upscale_description
+                )
+            )
+            put(
+                SwitchSetting(
                     BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS,
                     titleId = R.string.renderer_asynchronous_shaders,
                     descriptionId = R.string.renderer_asynchronous_shaders_description

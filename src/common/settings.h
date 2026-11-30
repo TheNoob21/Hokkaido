@@ -448,6 +448,12 @@ struct Values {
     SwitchableSetting<OotAntiAliasing> oot_anti_aliasing{linkage, OotAntiAliasing::Game,
                                                          "oot_anti_aliasing", Category::Renderer};
 #endif
+    // Ocarina of Time with the SGSR2 window adapting filter, below 1x resolution scale: SGSR2
+    // writes the game's output at full size from the scene at the render resolution
+    // (video_core/sgsr2.h). Changes take effect on the next frame.
+    SwitchableSetting<bool> oot_sgsr2_upscale{
+        linkage, false, "oot_sgsr2_upscale", Category::Renderer, Specialization::Default,
+        true,    true};
 
     SwitchableSetting<std::string> post_shader_chain{linkage,
                                                      std::string(),

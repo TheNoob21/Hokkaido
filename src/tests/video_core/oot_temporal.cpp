@@ -226,6 +226,31 @@ TEST_CASE("SGSR2 writes 1x to 2x the render resolution on each axis",
     CHECK_FALSE(SupportedOutput({960, 540}, {960, 539}));
 }
 
+TEST_CASE("SGSR2 writes the full size only from a smaller scene and within the screen",
+          "[video_core][oot_temporal]") {
+    // Handheld at 0.5x and 0.75x on a 1080p screen.
+    CHECK(FullSizeRefusal({960, 540}, {1920, 1080}, {1920, 1080}) == nullptr);
+    CHECK(FullSizeRefusal({1440, 810}, {1920, 1080}, {1920, 1080}) == nullptr);
+    CHECK(FullSizeRefusal({960, 540}, {1920, 1080}, {2560, 1440}) == nullptr);
+    // 1x, above 1x and below 0.5x: nothing to upscale, or more than SGSR2 is made for.
+    CHECK(FullSizeRefusal({1920, 1080}, {1920, 1080}, {1920, 1080}) != nullptr);
+    CHECK(FullSizeRefusal({3840, 2160}, {1920, 1080}, {3840, 2160}) != nullptr);
+    CHECK(FullSizeRefusal({480, 270}, {1920, 1080}, {1920, 1080}) != nullptr);
+    // Docked on a 1080p screen, or a screen area a little short of the full size.
+    CHECK(FullSizeRefusal({1280, 720}, {2560, 1440}, {1920, 1080}) != nullptr);
+    CHECK(FullSizeRefusal({960, 540}, {1920, 1080}, {1918, 1080}) != nullptr);
+    CHECK(FullSizeRefusal({960, 540}, {1920, 1080}, {0, 0}) != nullptr);
+}
+
+TEST_CASE("A full-size output skips the window filter only when its crop covers the screen",
+          "[video_core][oot_temporal]") {
+    CHECK(CoversScreen({1920, 1080}, {1920, 1080}));
+    CHECK(CoversScreen({2560, 1440}, {1920, 1080}));
+    CHECK_FALSE(CoversScreen({1920, 1080}, {2400, 1080}));
+    CHECK_FALSE(CoversScreen({1920, 1080}, {1920, 1200}));
+    CHECK_FALSE(CoversScreen({1920, 1080}, {0, 0}));
+}
+
 TEST_CASE("SGSR2 Vulkan failures latch once and success clears only an unlatched streak",
           "[video_core][oot_temporal]") {
     FailureLatch state;
