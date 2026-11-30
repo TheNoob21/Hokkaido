@@ -383,12 +383,36 @@ void EmulationSession::ShutdownEmulation() {
         m_system.ShutdownMainProcess();
         m_load_result = Core::SystemResultStatus::ErrorNotInitialized;
         m_window.reset();
+        m_shutdown_cv.notify_all();
+        // The UI already moved on to the new launch; telling it this game stopped would close it.
+        if (std::exchange(m_quiet_stop, false)) {
+            return;
+        }
         OnEmulationStopped(Core::SystemResultStatus::Success);
         return;
     }
 
     // Tear down the render window.
     m_window.reset();
+}
+
+void EmulationSession::StopPreviousSession() {
+    std::unique_lock lock(m_mutex);
+    if (m_load_result != Core::SystemResultStatus::Success) {
+        return;
+    }
+    // A game started from the game list after Android destroyed the old activity does not stop
+    // the session that is still loaded and paused. Loading on top of it hangs, so stop it the
+    // same way the in-game Exit does and wait for its thread to finish the shutdown.
+    LOG_WARNING(Frontend, "A previous game is still loaded; stopping it before the new launch");
+    m_quiet_stop = true;
+    m_is_running = false;
+    m_cv.notify_one();
+    if (!m_shutdown_cv.wait_for(lock, std::chrono::seconds(20), [&] {
+            return m_load_result != Core::SystemResultStatus::Success;
+        })) {
+        LOG_ERROR(Frontend, "The previous game did not stop within 20 seconds");
+    }
 }
 
 void EmulationSession::PauseEmulation() {
@@ -539,6 +563,8 @@ static Core::SystemResultStatus RunEmulation(const std::string& filepath,
     SCOPE_EXIT {
         EmulationSession::GetInstance().ShutdownEmulation();
     };
+
+    EmulationSession::GetInstance().StopPreviousSession();
 
     jconst result = EmulationSession::GetInstance().InitializeEmulation(filepath, program_index,
                                                                         frontend_initiated);

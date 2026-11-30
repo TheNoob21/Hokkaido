@@ -45,6 +45,7 @@ public:
     void PauseEmulation();
     void UnPauseEmulation();
     void HaltEmulation();
+    void StopPreviousSession();
     void RunEmulation();
     void ShutdownEmulation();
     void RequestDiskShaderCacheReload(u64 program_id);
@@ -95,6 +96,8 @@ private:
 
     // Synchronization
     std::condition_variable_any m_cv;
+    std::condition_variable_any m_shutdown_cv;
+    bool m_quiet_stop = false;
     mutable std::mutex m_mutex;
 
     // Program index for next boot
