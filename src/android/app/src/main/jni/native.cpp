@@ -370,6 +370,8 @@ void EmulationSession::ShutdownEmulation() {
     }
 
     m_is_running = false;
+    m_is_paused = false;
+    m_stop_requested = false;
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -396,23 +398,29 @@ void EmulationSession::ShutdownEmulation() {
     m_window.reset();
 }
 
-void EmulationSession::StopPreviousSession() {
+bool EmulationSession::StopPreviousSession() {
     std::unique_lock lock(m_mutex);
     if (m_load_result != Core::SystemResultStatus::Success) {
-        return;
+        return true;
     }
     // A game started from the game list after Android destroyed the old activity does not stop
     // the session that is still loaded and paused. Loading on top of it hangs, so stop it the
     // same way the in-game Exit does and wait for its thread to finish the shutdown.
     LOG_WARNING(Frontend, "A previous game is still loaded; stopping it before the new launch");
     m_quiet_stop = true;
+    m_stop_requested = true;
     m_is_running = false;
     m_cv.notify_one();
     if (!m_shutdown_cv.wait_for(lock, std::chrono::seconds(20), [&] {
             return m_load_result != Core::SystemResultStatus::Success;
         })) {
+        // Booting on top of the live session would hang, so fail this launch instead. The old
+        // session reports its own stop normally if it ends later.
         LOG_ERROR(Frontend, "The previous game did not stop within 20 seconds");
+        m_quiet_stop = false;
+        return false;
     }
+    return true;
 }
 
 void EmulationSession::PauseEmulation() {
@@ -436,7 +444,7 @@ void EmulationSession::HaltEmulation() {
 void EmulationSession::RunEmulation() {
     {
         std::scoped_lock lock(m_mutex);
-        m_is_running = true;
+        m_is_running = !std::exchange(m_stop_requested, false);
     }
 
     // Load the disk shader cache.
@@ -560,11 +568,13 @@ static Core::SystemResultStatus RunEmulation(const std::string& filepath,
         return Core::SystemResultStatus::ErrorLoader;
     }
 
+    if (!EmulationSession::GetInstance().StopPreviousSession()) {
+        return Core::SystemResultStatus::ErrorUnknown;
+    }
+
     SCOPE_EXIT {
         EmulationSession::GetInstance().ShutdownEmulation();
     };
-
-    EmulationSession::GetInstance().StopPreviousSession();
 
     jconst result = EmulationSession::GetInstance().InitializeEmulation(filepath, program_index,
                                                                         frontend_initiated);
