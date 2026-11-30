@@ -27,16 +27,8 @@ SGSR::SGSR(const Device& device, MemoryAllocator& memory_allocator, size_t image
     , m_extent{extent}
     , m_edge_dir{edge_dir}
 {
-    // Not finished yet initializing at ctor time?
     m_dynamic_images.resize(m_image_count);
-    for (auto& images : m_dynamic_images) {
-        images.image = CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
-        images.image_view = CreateWrappedImageView(device, images.image, VK_FORMAT_R16G16B16A16_SFLOAT);
-    }
-
     m_renderpass = CreateWrappedRenderPass(device, VK_FORMAT_R16G16B16A16_SFLOAT);
-    for (auto& images : m_dynamic_images)
-        images.framebuffer = CreateWrappedFramebuffer(device, m_renderpass, images.image_view, m_extent);
 
     m_sampler = CreateBilinearSampler(device);
     m_vert_shader = BuildShader(device, SGSR1_SHADER_VERT_SPV);
@@ -78,19 +70,36 @@ void SGSR::UpdateDescriptorSets(const Device& device, VkImageView image_view, si
     device.GetLogical().UpdateDescriptorSets(updates, {});
 }
 
-void SGSR::UploadImages(const Device& device, Scheduler& scheduler) {
-    if (!m_images_ready) {
-        scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-            for (auto& image : m_dynamic_images)
-                ClearColorImage(cmdbuf, *image.image);
-        });
-        scheduler.Finish();
-        m_images_ready = true;
+void SGSR::CreateImages(const Device& device, Scheduler& scheduler, Images& images) {
+    images.image = CreateWrappedImage(m_memory_allocator, m_extent, VK_FORMAT_R16G16B16A16_SFLOAT);
+    images.image_view = CreateWrappedImageView(device, images.image, VK_FORMAT_R16G16B16A16_SFLOAT);
+    images.framebuffer =
+        CreateWrappedFramebuffer(device, m_renderpass, images.image_view, m_extent);
+    // The clear takes the new image to the general layout; the draw recorded after it reads that.
+    const VkImage image = *images.image;
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([image](vk::CommandBuffer cmdbuf) { ClearColorImage(cmdbuf, image); });
+}
+
+void SGSR::ReleaseImages(Scheduler& scheduler) {
+    if (std::ranges::none_of(m_dynamic_images,
+                             [](const Images& images) { return bool(images.image); })) {
+        return;
+    }
+    // Frames already recorded, for any swapchain image, may still read or write these images.
+    scheduler.Finish();
+    for (Images& images : m_dynamic_images) {
+        images.framebuffer.reset();
+        images.image_view.reset();
+        images.image.reset();
     }
 }
 
 VkImageView SGSR::Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage source_image, VkImageView source_image_view, VkExtent2D input_image_extent, const Common::Rectangle<f32>& crop_rect) {
     Images& images = m_dynamic_images[image_index];
+    if (!images.image) {
+        CreateImages(device, scheduler, images);
+    }
     auto const output_image = *images.image;
     auto const descriptor_set = images.descriptor_sets[0];
     auto const framebuffer = *images.framebuffer;
@@ -125,7 +134,6 @@ VkImageView SGSR::Draw(const Device& device, Scheduler& scheduler, size_t image_
     viewport_con[7] = std::bit_cast<u32>((std::min)(crop_rect.top, crop_rect.bottom));
     viewport_con[8] = std::bit_cast<u32>(edge_sharpness);
 
-    UploadImages(device, scheduler);
     UpdateDescriptorSets(device, source_image_view, image_index);
 
     scheduler.RequestOutsideRenderPassOperationContext();

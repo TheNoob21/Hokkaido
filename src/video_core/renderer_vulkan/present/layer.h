@@ -111,6 +111,10 @@ private:
     VkExtent2D post_process_extent{};
 #endif
     std::vector<u64> resource_ticks{};
+    /// Presents in a row shown as they are, skipping the window filter: after SGSR_IDLE_PRESENTS
+    /// of them the filter's output images are freed (made again when the filter is used).
+    static constexpr u32 SGSR_IDLE_PRESENTS = 600;
+    u32 sgsr_idle_presents{};
 };
 
 } // namespace Vulkan

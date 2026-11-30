@@ -149,6 +149,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     };
 
     if (!already_upscaled) {
+        sgsr_idle_presents = 0;
         if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
             source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
@@ -162,6 +163,12 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
             source_image_view = fsr3->Draw(device, scheduler, image_index, source_image,
                                            source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
+        }
+    } else if (auto* sgsr = std::get_if<SGSR>(&sr_filter)) {
+        // A long stretch of frames shown as they are leaves the window filter's images unused:
+        // they are freed once, and made again the next time the filter draws.
+        if (sgsr_idle_presents < SGSR_IDLE_PRESENTS && ++sgsr_idle_presents == SGSR_IDLE_PRESENTS) {
+            sgsr->ReleaseImages(scheduler);
         }
     }
 

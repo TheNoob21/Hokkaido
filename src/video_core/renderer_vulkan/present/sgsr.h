@@ -17,9 +17,15 @@ public:
     static constexpr size_t SGSR_STAGE_COUNT = 1;
     explicit SGSR(const Device& device, MemoryAllocator& memory_allocator, size_t image_count, VkExtent2D extent, bool edge_dir);
     VkImageView Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage source_image, VkImageView source_image_view, VkExtent2D input_image_extent, const Common::Rectangle<f32>& crop_rect);
+    /// Frees the output images once the GPU is done with them. Draw makes them again.
+    void ReleaseImages(Scheduler& scheduler);
+
 private:
+    struct Images;
+
     void Initialize(const Device& device);
-    void UploadImages(const Device& device, Scheduler& scheduler);
+    /// Makes one swapchain image's output image, cleared, the first time it is drawn to.
+    void CreateImages(const Device& device, Scheduler& scheduler, Images& images);
     void UpdateDescriptorSets(const Device& device, VkImageView image_view, size_t image_index);
 
     MemoryAllocator& m_memory_allocator;
@@ -41,8 +47,10 @@ private:
         vk::ImageView image_view;
         vk::Framebuffer framebuffer;
     };
+    /// One per swapchain image. The output images are made on first use and freed by
+    /// ReleaseImages: a frame shown as it is (already upscaled) skips this pass, and then its
+    /// window-size images cost no memory.
     std::vector<Images> m_dynamic_images;
-    bool m_images_ready{};
     bool m_edge_dir{};
 };
 
