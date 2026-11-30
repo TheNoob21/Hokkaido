@@ -838,6 +838,9 @@ void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset
         size = static_cast<u32>((u64{size} + 68) / 69 * 72);
         stride = 72;
     }
+    if (Common::DkbFrameTrace::Enabled()) {
+        ++scheduler.BindTrace().vertex_buffer_binds;
+    }
     if (device.IsExtExtendedDynamicStateSupported()) {
         scheduler.Record([index, buffer, offset, size, stride](vk::CommandBuffer cmdbuf) {
             const VkDeviceSize vk_offset = buffer != VK_NULL_HANDLE ? offset : 0;
@@ -896,6 +899,9 @@ void BufferCacheRuntime::BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bi
     const u32 binding_count = max_binding - min_binding;
     if (binding_count == 0) {
         return;
+    }
+    if (Common::DkbFrameTrace::Enabled()) {
+        ++scheduler.BindTrace().vertex_buffer_binds;
     }
     if (device.IsExtExtendedDynamicStateSupported()) {
         scheduler.Record([bindings_ = std::move(bindings), buffer_handles_ = std::move(buffer_handles), binding_count](vk::CommandBuffer cmdbuf) {

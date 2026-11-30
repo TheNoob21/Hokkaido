@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/alignment.h"
+#include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "common/dkb_frame_trace.h"
 #include "common/logging.h"
@@ -59,6 +60,25 @@ enum class GpuWorkRole : u8 {
     MeshDirect,   ///< mesh program dispatch without a task
     MeshDraw,     ///< draw of the emulation's output
     Count,
+};
+
+/// What changed before a timed draw of the GPU work trace, summed in the DKB draw_class line.
+enum class DrawTraceFlag : u8 {
+    None = 0,
+    Draw = 1 << 0,               ///< a graphics draw
+    PipelineBound = 1 << 1,      ///< its pipeline was bound
+    SameShaders = 1 << 2,        ///< the bound pipeline has the previous draw's shaders
+    DescriptorsChanged = 1 << 3, ///< its descriptor payload differs from the previous draw's
+    FirstInPass = 1 << 4,        ///< the first draw of its render pass
+};
+DECLARE_ENUM_FLAG_OPERATORS(DrawTraceFlag)
+
+/// How a draw's descriptors reach the command buffer.
+enum class DescriptorBind : u8 {
+    None,         ///< nothing bound (no descriptors, or the bound set still matches)
+    Push,         ///< push descriptor
+    BufferOffset, ///< descriptor buffer offset
+    Set,          ///< descriptor set
 };
 
 /// The scheduler abstracts command buffer and fence management with an interface that's able to do
@@ -116,16 +136,18 @@ public:
     /// Worker thread, inside a recorded command: timestamps one draw or dispatch of a sampled
     /// submission. A draw passes its vertex and fragment hashes, a dispatch its compute hash.
     /// Mesh emulation work also passes its role, summed per role in the DKB mesh_work line.
+    /// Draws pass what changed before them, summed in the DKB draw_class and draw_runs lines.
     template <typename Func>
     void TraceGpuWork(vk::CommandBuffer cmdbuf, u64 hash, u64 fragment_hash,
-                      std::array<u32, 3> size, Func&& work,
-                      GpuWorkRole role = GpuWorkRole::Generic) {
+                      std::array<u32, 3> size, Func&& work, GpuWorkRole role = GpuWorkRole::Generic,
+                      DrawTraceFlag flags = DrawTraceFlag::None) {
         if (!trace_gpu_recording || !trace_work_pool || trace_work_count == TraceMaxWork) {
             work();
             return;
         }
         const u32 query = trace_work_count * 2;
-        trace_work_items[trace_work_count++] = {hash, fragment_hash, size, role};
+        trace_work_items[trace_work_count++] = {
+            hash, fragment_hash, size, role, flags, static_cast<u16>(trace_gpu_count)};
         cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_work_pool, query);
         work();
         cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_work_pool, query + 1);
@@ -200,6 +222,55 @@ public:
     /// Mesh emulation counters since the last call (frame trace).
     MeshBatch::Stats TakeMeshStats() {
         return std::exchange(mesh_stats, {});
+    }
+
+    /// Frame trace: state binds recorded since the last TakeBindStats call.
+    struct BindStats {
+        u64 draws{};
+        u64 pipeline_binds{};
+        u64 pipeline_same_shaders{}; ///< the bound pipeline has the previous draw's shaders
+        u64 pipeline_rebinds{};      ///< the previous draw's pipeline, bound again after a reset
+        u64 push_descriptors{};
+        u64 buffer_offsets{};
+        u64 descriptor_sets{};
+        u64 descriptor_repeats{}; ///< pipeline still bound and the previous draw's payload
+        u64 push_constants{};
+        u64 push_constant_repeats{}; ///< pipeline still bound and the previous draw's bytes
+        u64 mesh_push_constants{};   ///< pushed by the mesh emulation's dispatches
+        u64 vertex_buffer_binds{};
+        u64 query_begins{};
+    };
+
+    /// One draw's binds as ConfigureDraw records them (frame trace).
+    struct DrawBinds {
+        const void* pipeline{};
+        std::array<u64, 6> shader_hashes{};
+        bool bind_pipeline{};
+        DescriptorBind descriptor_bind{};
+        std::span<const std::byte> descriptors;
+        /// The bytes of each push constant call (rescaling words, down factor, render area),
+        /// empty when it is not pushed.
+        std::array<std::span<const std::byte>, 3> push_constants{};
+        u32 mesh_push_constants{};
+    };
+
+    /// Frame trace, recording thread: counts a draw's binds and compares them with the previous
+    /// draw's. It only counts; every bind is still recorded.
+    void TraceDrawBinds(const DrawBinds& draw);
+
+    /// What changed before the last draw TraceDrawBinds counted.
+    [[nodiscard]] DrawTraceFlag LastDrawTraceFlags() const {
+        return last_draw_flags;
+    }
+
+    /// Frame trace, recording thread: the bind counters, for the buffer and query caches.
+    BindStats& BindTrace() {
+        return bind_stats;
+    }
+
+    /// Bind counters since the last call (frame trace).
+    BindStats TakeBindStats() {
+        return std::exchange(bind_stats, {});
     }
 
     /// The graphics pipeline bound in the current command buffer, if the scheduler knows it.
@@ -542,6 +613,18 @@ private:
     u64 render_pass_serial{};
     MeshBatch::RunTracker mesh_runs;
     MeshBatch::Stats mesh_stats;
+    /// Frame trace, recording thread: bind counters and the previous draw's binds.
+    struct LastDrawBinds {
+        bool valid{};
+        const void* pipeline{}; ///< Compared only, never used
+        std::array<u64, 6> shader_hashes{};
+        u64 pass_serial{};
+        std::vector<std::byte> descriptors;
+        std::array<std::vector<std::byte>, 3> push_constants;
+    };
+    BindStats bind_stats;
+    LastDrawBinds last_draw_binds;
+    DrawTraceFlag last_draw_flags{};
     std::unique_ptr<CommandPool> command_pool;
 
     std::unique_ptr<UploadBatch> upload_batch;
@@ -584,12 +667,16 @@ private:
         /// Dispatch grid, or vertex and instance counts of a draw; zero when indirect.
         std::array<u32, 3> size{};
         GpuWorkRole role{};
+        DrawTraceFlag flags{};
+        u16 submission{}; ///< Index of the sampled submission it was recorded in
     };
     vk::QueryPool trace_work_pool;
     std::vector<WorkTrace> trace_work_items;
     u32 trace_work_count{};
     Common::DkbFrameTrace::RateLimit trace_gpu_rate;
     u64 trace_gpu_tick{};
+    /// Host monotonic time (ns) right after the sample's first submission was queued.
+    u64 trace_first_host_ns{};
     u64 trace_frame_end{};
     u64 trace_sample_frame{};
     u32 trace_gpu_count{};

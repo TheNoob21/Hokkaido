@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <algorithm>
 #include <vector>
@@ -657,6 +658,70 @@ bool Scheduler::UpdateDescriptorBufferChunk(u32 descriptor_chunk) {
     return true;
 }
 
+void Scheduler::TraceDrawBinds(const DrawBinds& draw) {
+    LastDrawBinds& last{last_draw_binds};
+    const auto same_bytes = [](const std::vector<std::byte>& previous,
+                               std::span<const std::byte> bytes) {
+        return previous.size() == bytes.size() &&
+               (bytes.empty() || std::memcmp(previous.data(), bytes.data(), bytes.size()) == 0);
+    };
+    DrawTraceFlag flags{DrawTraceFlag::Draw};
+    ++bind_stats.draws;
+    if (draw.bind_pipeline) {
+        flags |= DrawTraceFlag::PipelineBound;
+        ++bind_stats.pipeline_binds;
+        if (last.valid && last.shader_hashes == draw.shader_hashes) {
+            flags |= DrawTraceFlag::SameShaders;
+            ++bind_stats.pipeline_same_shaders;
+        }
+        if (last.valid && last.pipeline == draw.pipeline) {
+            ++bind_stats.pipeline_rebinds;
+        }
+    }
+    const bool same_descriptors{last.valid && same_bytes(last.descriptors, draw.descriptors)};
+    if (!same_descriptors) {
+        flags |= DrawTraceFlag::DescriptorsChanged;
+    }
+    switch (draw.descriptor_bind) {
+    case DescriptorBind::None:
+        break;
+    case DescriptorBind::Push:
+        ++bind_stats.push_descriptors;
+        break;
+    case DescriptorBind::BufferOffset:
+        ++bind_stats.buffer_offsets;
+        break;
+    case DescriptorBind::Set:
+        ++bind_stats.descriptor_sets;
+        break;
+    }
+    if (draw.descriptor_bind != DescriptorBind::None && !draw.bind_pipeline && same_descriptors) {
+        ++bind_stats.descriptor_repeats;
+    }
+    for (size_t i = 0; i < draw.push_constants.size(); ++i) {
+        const std::span<const std::byte> bytes{draw.push_constants[i]};
+        if (bytes.empty()) {
+            continue;
+        }
+        ++bind_stats.push_constants;
+        std::vector<std::byte>& previous{last.push_constants[i]};
+        if (last.valid && !draw.bind_pipeline && same_bytes(previous, bytes)) {
+            ++bind_stats.push_constant_repeats;
+        }
+        previous.assign(bytes.begin(), bytes.end());
+    }
+    bind_stats.mesh_push_constants += draw.mesh_push_constants;
+    if (!last.valid || last.pass_serial != render_pass_serial) {
+        flags |= DrawTraceFlag::FirstInPass;
+    }
+    last.valid = true;
+    last.pipeline = draw.pipeline;
+    last.shader_hashes = draw.shader_hashes;
+    last.pass_serial = render_pass_serial;
+    last.descriptors.assign(draw.descriptors.begin(), draw.descriptors.end());
+    last_draw_flags = flags;
+}
+
 void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("VulkanWorker");
     const Common::DkbCpuTrace::Registration trace_thread{Common::DkbCpuTrace::Role::VulkanWorker};
@@ -897,6 +962,25 @@ void Scheduler::ReportWorkTimes() {
     };
     std::map<std::pair<u64, u64>, Totals> by_shaders;
     std::array<Totals, static_cast<size_t>(GpuWorkRole::Count)> by_role{};
+    // Draws by what changed before them (nothing, descriptors only, a pipeline with the same
+    // shaders, one with new shaders, first draw of a pass) and by vertex count (up to 64, up to
+    // 1024, more, indirect).
+    std::array<std::array<Totals, 4>, 5> draw_classes{};
+    const auto draw_class = [](DrawTraceFlag flags) -> size_t {
+        if (True(flags & DrawTraceFlag::FirstInPass)) {
+            return 4;
+        }
+        if (True(flags & DrawTraceFlag::PipelineBound)) {
+            return True(flags & DrawTraceFlag::SameShaders) ? 2 : 3;
+        }
+        return True(flags & DrawTraceFlag::DescriptorsChanged) ? 1 : 0;
+    };
+    const auto vertex_bucket = [](u32 vertices) -> size_t {
+        return vertices == 0 ? 3 : vertices <= 64 ? 0 : vertices <= 1024 ? 1 : 2;
+    };
+    const auto is_draw = [](const WorkTrace& item) {
+        return item.role == GpuWorkRole::Generic && True(item.flags & DrawTraceFlag::Draw);
+    };
     double total_ms{};
     for (u32 i = 0; i < count; ++i) {
         if (results[i * 2].available == 0 || results[i * 2 + 1].available == 0) {
@@ -917,6 +1001,11 @@ void Scheduler::ReportWorkTimes() {
         };
         add(by_shaders[{item.hash, item.fragment_hash}]);
         add(by_role[static_cast<size_t>(item.role)]);
+        if (is_draw(item)) {
+            Totals& cell{draw_classes[draw_class(item.flags)][vertex_bucket(item.size[0])]};
+            cell.total_ms += ms;
+            ++cell.count;
+        }
         total_ms += ms;
     }
     std::vector<std::pair<std::pair<u64, u64>, Totals>> sorted(by_shaders.begin(),
@@ -939,6 +1028,81 @@ void Scheduler::ReportWorkTimes() {
     LOG_INFO(Render_Vulkan,
              "DKB gpu_work renderer_frame={} timed={} timed_sum_ms={:.3f} slowest:{}",
              trace_sample_frame, count, total_ms, slowest);
+    static constexpr std::array<const char*, 5> class_names{
+        "nothing", "descriptors", "same_shaders", "new_shaders", "pass_first"};
+    std::string classes;
+    u32 class_draws{};
+    for (size_t index = 0; index < draw_classes.size(); ++index) {
+        classes += fmt::format(" {}=", class_names[index]);
+        for (size_t bucket = 0; bucket < draw_classes[index].size(); ++bucket) {
+            const Totals& cell{draw_classes[index][bucket]};
+            classes +=
+                fmt::format("{}{}x/{:.3f}ms", bucket == 0 ? "" : ",", cell.count, cell.total_ms);
+            class_draws += cell.count;
+        }
+    }
+    if (class_draws != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "DKB draw_class renderer_frame={} timed_draws={}{} (cells: up to 64 vertices, "
+                 "up to 1024, more, indirect)",
+                 trace_sample_frame, class_draws, classes);
+    }
+    // Runs of draws with the same shaders, in recording order; any other timed item or a new
+    // submission ends a run. Draws without a result still count here.
+    struct Runs {
+        u32 draws{};
+        u32 runs{};
+        u32 longest{};
+    };
+    std::map<std::pair<u64, u64>, Runs> runs;
+    std::pair<u64, u64> run_shaders{};
+    u32 run_length{};
+    u16 run_submission{};
+    u32 run_draws{};
+    u32 total_runs{};
+    const auto close_run = [&] {
+        if (run_length == 0) {
+            return;
+        }
+        Runs& entry{runs[run_shaders]};
+        ++entry.runs;
+        entry.longest = (std::max)(entry.longest, run_length);
+        ++total_runs;
+        run_length = 0;
+    };
+    for (u32 i = 0; i < count; ++i) {
+        const WorkTrace& item = trace_work_items[i];
+        if (!is_draw(item)) {
+            close_run();
+            continue;
+        }
+        const std::pair<u64, u64> shaders{item.hash, item.fragment_hash};
+        if (shaders != run_shaders || item.submission != run_submission) {
+            close_run();
+        }
+        run_shaders = shaders;
+        run_submission = item.submission;
+        ++run_length;
+        ++runs[shaders].draws;
+        ++run_draws;
+    }
+    close_run();
+    if (run_draws != 0) {
+        std::vector<std::pair<std::pair<u64, u64>, Runs>> top(runs.begin(), runs.end());
+        std::ranges::sort(top, std::greater<>{},
+                          [](const auto& entry) { return entry.second.draws; });
+        if (top.size() > 4) {
+            top.resize(4);
+        }
+        std::string top_text;
+        for (const auto& [shaders, entry] : top) {
+            top_text +=
+                fmt::format(" s1:{:016x}+s5:{:016x}=draws:{},runs:{},longest:{}", shaders.first,
+                            shaders.second, entry.draws, entry.runs, entry.longest);
+        }
+        LOG_INFO(Render_Vulkan, "DKB draw_runs renderer_frame={} draws={} runs={} pairs={} top:{}",
+                 trace_sample_frame, run_draws, total_runs, runs.size(), top_text);
+    }
     const auto role = [&](GpuWorkRole which) -> const Totals& {
         return by_role[static_cast<size_t>(which)];
     };
@@ -1015,9 +1179,10 @@ void Scheduler::TraceGpuSubmission() {
                  "DKB gpu_frame renderer_frame={} last_submission_tick={} "
                  "gpu_frame_span_ms={:.3f} gpu_submission_sum_ms={:.3f} "
                  "measured_submissions={} dropped_submissions={} "
-                 "valid_bits={} period_ns={}",
+                 "valid_bits={} period_ns={} first_ticks={} host_ns={}",
                  trace_sample_frame, trace_gpu_tick, span_ms, total_ms, trace_gpu_count,
-                 trace_gpu_skipped, trace_timestamp_bits, trace_timestamp_period);
+                 trace_gpu_skipped, trace_timestamp_bits, trace_timestamp_period,
+                 results[0].timestamp, trace_first_host_ns);
         for (const auto& [duration_ms, index] : slowest) {
             if (duration_ms < 10.0) {
                 continue;
@@ -1037,6 +1202,7 @@ void Scheduler::TraceGpuSubmission() {
         }
         ReportWorkTimes();
         trace_gpu_tick = 0;
+        trace_first_host_ns = 0;
         trace_gpu_count = 0;
         trace_gpu_skipped = 0;
         trace_gpu_pending = false;
@@ -1079,12 +1245,14 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         };
         upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
         upload_cmdbuf.End();
+        bool trace_first_submission{};
         if (trace_gpu_recording) {
             cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_query_pool,
                                  trace_gpu_count * 2 + 1);
             trace_gpu_tick = signal_value;
             trace_work.tick = signal_value;
             trace_submissions[trace_gpu_count] = trace_work;
+            trace_first_submission = trace_gpu_count == 0;
             ++trace_gpu_count;
             trace_gpu_recording = false;
         } else if (trace_gpu_sampling) {
@@ -1128,6 +1296,13 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         default:
             vk::Check(result);
             break;
+        }
+        if (trace_first_submission) {
+            // The GPU starts the sample's first timestamp after this: pairs ticks with host time.
+            trace_first_host_ns =
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
         }
         if (trace_frame_end != 0) {
             if (trace_gpu_sampling) {

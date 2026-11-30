@@ -1233,6 +1233,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         Profile::Scope scope{Profile::Zone::DrawRecord};
         scheduler.TraceGraphicsPipeline(pipeline->ShaderHashes());
         trace_draw_hashes = {pipeline->ShaderHashes()[1], pipeline->ShaderHashes()[5]};
+        trace_draw_flags = scheduler.LastDrawTraceFlags();
         draw_func();
     }
     keep_emulation_buffers();
@@ -1600,13 +1601,15 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             });
             return;
         }
-        scheduler.Record([this, draw_params, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
+        scheduler.Record([this, draw_params, hashes = trace_draw_hashes,
+                          flags = trace_draw_flags](vk::CommandBuffer cmdbuf) {
             if (scheduler.GraphicsPipelineMissing()) {
                 return;
             }
             scheduler.TraceGpuWork(
                 cmdbuf, hashes.first, hashes.second,
-                {draw_params.num_vertices, draw_params.num_instances, 0}, [&] {
+                {draw_params.num_vertices, draw_params.num_instances, 0},
+                [&] {
                     if (draw_params.is_indexed) {
                         cmdbuf.DrawIndexed(draw_params.num_vertices, draw_params.num_instances,
                                            draw_params.first_index, draw_params.base_vertex,
@@ -1615,7 +1618,8 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
                         cmdbuf.Draw(draw_params.num_vertices, draw_params.num_instances,
                                     draw_params.base_vertex, draw_params.base_instance);
                     }
-                });
+                },
+                GpuWorkRole::Generic, flags);
         });
 
         // Log draw call
@@ -1696,21 +1700,25 @@ void RasterizerVulkan::DrawIndirect() {
             return;
         }
         scheduler.Record([this, buffer_obj = buffer->Handle(), offset, params,
-                          hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
+                          hashes = trace_draw_hashes,
+                          flags = trace_draw_flags](vk::CommandBuffer cmdbuf) {
             if (scheduler.GraphicsPipelineMissing()) {
                 return;
             }
-            scheduler.TraceGpuWork(cmdbuf, hashes.first, hashes.second, {}, [&] {
-                if (params.is_indexed) {
-                    cmdbuf.DrawIndexedIndirect(buffer_obj, offset,
-                                               static_cast<u32>(params.max_draw_counts),
-                                               static_cast<u32>(params.stride));
-                } else {
-                    cmdbuf.DrawIndirect(buffer_obj, offset,
-                                        static_cast<u32>(params.max_draw_counts),
-                                        static_cast<u32>(params.stride));
-                }
-            });
+            scheduler.TraceGpuWork(
+                cmdbuf, hashes.first, hashes.second, {},
+                [&] {
+                    if (params.is_indexed) {
+                        cmdbuf.DrawIndexedIndirect(buffer_obj, offset,
+                                                   static_cast<u32>(params.max_draw_counts),
+                                                   static_cast<u32>(params.stride));
+                    } else {
+                        cmdbuf.DrawIndirect(buffer_obj, offset,
+                                            static_cast<u32>(params.max_draw_counts),
+                                            static_cast<u32>(params.stride));
+                    }
+                },
+                GpuWorkRole::Generic, flags);
         });
 
         // Log indirect draw call
@@ -3698,6 +3706,23 @@ void RasterizerVulkan::TickFrame() {
                      trace_zero_direct, trace_capture_dropped,
                      static_cast<double>(trace_draws) / trace_window_frames,
                      static_cast<double>(trace_zero_direct) / trace_window_frames);
+            const Scheduler::BindStats binds{scheduler.TakeBindStats()};
+            LOG_INFO(Render_Vulkan,
+                     "DKB binds through_frame={} frames={} draws={} pipeline_binds={} "
+                     "pipeline_same_shaders={} pipeline_rebinds={} push_descriptors={} "
+                     "buffer_offsets={} descriptor_sets={} descriptor_repeats={} "
+                     "push_constants={} push_constant_repeats={} mesh_push_constants={} "
+                     "vertex_buffer_binds={} query_begins={} draws_per_frame={:.1f} "
+                     "pipeline_binds_per_frame={:.1f} query_begins_per_frame={:.1f} "
+                     "(totals since previous line)",
+                     trace_frame, trace_window_frames, binds.draws, binds.pipeline_binds,
+                     binds.pipeline_same_shaders, binds.pipeline_rebinds, binds.push_descriptors,
+                     binds.buffer_offsets, binds.descriptor_sets, binds.descriptor_repeats,
+                     binds.push_constants, binds.push_constant_repeats, binds.mesh_push_constants,
+                     binds.vertex_buffer_binds, binds.query_begins,
+                     static_cast<double>(binds.draws) / trace_window_frames,
+                     static_cast<double>(binds.pipeline_binds) / trace_window_frames,
+                     static_cast<double>(binds.query_begins) / trace_window_frames);
             trace_draws = trace_skipped = trace_indirect = trace_zero_direct = 0;
             const MeshBatch::Stats mesh{scheduler.TakeMeshStats()};
             if (mesh.draws != 0 || trace_mesh_probe_draws != 0) {

@@ -228,6 +228,9 @@ public:
         }
 
         ReserveHostQuery();
+        if (Common::DkbFrameTrace::Enabled()) {
+            ++scheduler.BindTrace().query_begins;
+        }
 
         scheduler.Record([query_pool = current_query_pool,
                                  query_index = current_bank_slot](vk::CommandBuffer cmdbuf) {

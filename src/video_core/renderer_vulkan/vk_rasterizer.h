@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -554,6 +555,8 @@ private:
     u64 trace_zero_direct{};
     /// Vertex and fragment hashes of the draw being recorded, for GPU timing.
     std::pair<u64, u64> trace_draw_hashes{};
+    /// What changed before it, for the same.
+    DrawTraceFlag trace_draw_flags{};
     u32 trace_captures{};
     u32 trace_capture_dropped{};
     u32 trace_failure_details{};

@@ -1346,6 +1346,37 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
             last_descriptor_payload.assign(entries, entries + num_descriptor_entries);
         }
     }
+    if (Common::DkbFrameTrace::Enabled()) {
+        // Counts what the command below binds; it records the same either way.
+        const auto bytes = [](const auto& value) {
+            return std::span<const std::byte>{reinterpret_cast<const std::byte*>(&value),
+                                              sizeof(value)};
+        };
+        const f32 trace_down_factor{is_rescaling ? Settings::values.resolution_info.down_factor
+                                                 : 1.0f};
+        const u32 program_pushes{render_area.uses_render_area ? 3U : 2U};
+        scheduler.TraceDrawBinds({
+            .pipeline = this,
+            .shader_hashes = ShaderHashes(),
+            .bind_pipeline = bind_pipeline,
+            .descriptor_bind = !descriptor_set_layout   ? DescriptorBind::None
+                               : mesh_emulation         ? DescriptorBind::Set
+                               : uses_descriptor_buffer ? DescriptorBind::BufferOffset
+                               : uses_push_descriptor   ? DescriptorBind::Push
+                               : update_descriptors     ? DescriptorBind::Set
+                                                        : DescriptorBind::None,
+            .descriptors = {static_cast<const std::byte*>(descriptor_data),
+                            num_descriptor_entries * sizeof(DescriptorUpdateEntry)},
+            .push_constants = {bytes(rescaling.Data()),
+                               update_rescaling || mesh_emulation ? bytes(trace_down_factor)
+                                                                  : std::span<const std::byte>{},
+                               render_area.uses_render_area ? bytes(render_area.words)
+                                                            : std::span<const std::byte>{}},
+            .mesh_push_constants = !mesh_emulation || mesh_groups == 0 ? 0U
+                                   : mesh_emulation->has_task          ? program_pushes * 2 + 1
+                                                                       : program_pushes,
+        });
+    }
     scheduler.Record([this, descriptor_data, bind_pipeline, update_descriptors,
                       descriptor_buffer_offset, descriptor_buffer_chunk, bind_descriptor_buffer,
                       rescaling_data = rescaling.Data(), is_rescaling, update_rescaling,
