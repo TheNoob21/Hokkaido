@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <optional>
@@ -227,6 +228,9 @@ struct Sgsr2Pass::Impl {
         info.magFilter = info.minFilter = VK_FILTER_LINEAR;
         linear = device.GetLogical().CreateSampler(info);
     }
+    /// Records SGSR2's two passes from the frame's inputs alone (and SGSR2's own images).
+    void Dispatch(FrameSlot& slot, HistoryImages& history, const TemporalUpscaleInputs& in);
+
     const Device& device;
     Scheduler& scheduler;
     ComputePassDescriptorQueue& queue;
@@ -237,6 +241,7 @@ struct Sgsr2Pass::Impl {
     std::shared_ptr<HistoryImages> history;
     VideoCommon::Sgsr2::Stamp last;
     unsigned last_scale{};
+    std::chrono::steady_clock::time_point last_time{};
     ResetReason invalidated{ResetReason::FirstUse};
     ResetReason last_reset{ResetReason::FirstUse};
     const char* failure{"none"};
@@ -262,6 +267,7 @@ const char* Sgsr2Pass::FailureReason() const {
 bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     auto& s = *impl;
     const VkExtent2D extent = frame.extent;
+    const VkExtent2D output = frame.output_extent;
     const auto fail = [&](const char* reason) {
         s.failure = reason;
         Reset();
@@ -269,6 +275,9 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     };
     if (!frame.color || !frame.depth || !frame.target || !extent.width || !extent.height)
         return fail("null SGSR2 input handle or extent");
+    if (!VideoCommon::Sgsr2::SupportedOutput({extent.width, extent.height},
+                                             {output.width, output.height}))
+        return fail("SGSR2 output not 1x to 2x the render resolution");
     if (!s.point || !s.linear || !s.convert.Ready() || !s.upscale.Ready() ||
         !s.depth_resample.Ready())
         return fail("missing SGSR2 sampler or pipeline");
@@ -280,16 +289,30 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     if (!*it || (*it)->extent.width != extent.width || (*it)->extent.height != extent.height)
         *it = std::make_unique<FrameSlot>(s.device, s.allocator, extent, s.convert.SetLayout(),
                                           s.upscale.SetLayout(), s.depth_resample.SetLayout());
-    if (!s.history || s.history->extent.width != extent.width ||
-        s.history->extent.height != extent.height) {
-        s.history = std::make_shared<HistoryImages>(s.device, s.allocator, extent);
+    // A history of another size (the output turned full size or back, or a new extent) is let go
+    // of before the new one is made. Slots whose work is done drop their reference to it now; the
+    // others hold it until a later frame finds their work done, as the GPU may still read it.
+    if (s.history &&
+        (s.history->extent.width != output.width || s.history->extent.height != output.height)) {
+        s.history.reset();
     }
+    for (auto& entry : s.slots) {
+        if (entry && entry->history && entry->history != s.history &&
+            s.scheduler.IsFree(entry->tick)) {
+            entry->history.reset();
+        }
+    }
+    if (!s.history)
+        s.history = std::make_shared<HistoryImages>(s.device, s.allocator, output);
     auto& slot = **it;
     slot.tick = s.scheduler.CurrentTick();
     slot.history = s.history;
     auto& history = *s.history;
-    const VideoCommon::Sgsr2::Stamp now{
-        frame.frame, frame.channel, {extent.width, extent.height}, true};
+    const VideoCommon::Sgsr2::Stamp now{frame.frame,
+                                        frame.channel,
+                                        {extent.width, extent.height},
+                                        true,
+                                        {output.width, output.height}};
     const ResetReason stream_reset = VideoCommon::Sgsr2::StreamResetReason(
         s.last, s.last_scale, now, frame.scale, s.invalidated);
     for (const auto* image :
@@ -349,13 +372,45 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     const ResetReason reset_reason =
         stream_reset != ResetReason::None ? stream_reset : motion.reset;
     const bool reset = reset_reason != ResetReason::None;
-    Params params{.render_size = now.extent,
-                  .display_size = now.extent,
+    const auto time = std::chrono::steady_clock::now();
+    s.Dispatch(slot, history,
+               {
+                   .color = frame.color,
+                   .depth = depth,
+                   .motion = motion.view,
+                   .target = frame.target,
+                   .render_extent = extent,
+                   .output_extent = output,
+                   .jitter = frame.jitter,
+                   .frame_seconds =
+                       reset ? 0.0f : std::chrono::duration<float>(time - s.last_time).count(),
+                   .horizontal_fov = motion.horizontal_fov,
+                   .reset_history = reset,
+                   .static_camera = motion.static_camera,
+               });
+    slot.tick = s.scheduler.CurrentTick();
+    s.failure = "none";
+    s.last = now;
+    s.last_scale = frame.scale;
+    s.last_time = time;
+    s.invalidated = ResetReason::None;
+    s.last_reset = reset_reason;
+    s.scheduler.InvalidateState();
+    return true;
+}
+
+void Sgsr2Pass::Impl::Dispatch(FrameSlot& slot, HistoryImages& history,
+                               const TemporalUpscaleInputs& in) {
+    const VkExtent2D extent = in.render_extent;
+    const VkExtent2D output = in.output_extent;
+    Params params{.render_size = {extent.width, extent.height},
+                  .display_size = {output.width, output.height},
                   .render_rcp = {1.0f / extent.width, 1.0f / extent.height},
-                  .display_rcp = {1.0f / extent.width, 1.0f / extent.height}};
-    params.horizontal_fov = motion.horizontal_fov;
-    params.same_camera = motion.static_camera;
-    params.reset = reset;
+                  .display_rcp = {1.0f / output.width, 1.0f / output.height},
+                  .jitter = in.jitter};
+    params.horizontal_fov = in.horizontal_fov;
+    params.same_camera = in.static_camera;
+    params.reset = in.reset_history;
     std::memcpy(slot.uniform.Mapped().data(), &params, sizeof(params));
     slot.uniform.Flush();
 
@@ -363,7 +418,7 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
     const unsigned next = history.next;
     std::array<VkImage, 4> images{*slot.converted.image, *slot.ycocg.image,
                                   *history.images[0].image, *history.images[1].image};
-    s.scheduler.Record([images, init](vk::CommandBuffer cmd) {
+    scheduler.Record([images, init](vk::CommandBuffer cmd) {
         const VkMemoryBarrier inputs{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                                      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
@@ -389,32 +444,34 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, cleared);
         }
     });
-    s.queue.Acquire(s.scheduler, 6);
-    s.queue.AddBuffer(*slot.uniform, 0, sizeof(Params));
-    s.queue.AddSampledImage(frame.color, *s.point);
-    s.queue.AddSampledImage(depth, *s.point);
-    s.queue.AddSampledImage(motion.view, *s.point);
-    s.queue.AddImage(*slot.converted.view);
-    s.queue.AddImage(*slot.ycocg.view);
-    s.convert.Update(slot.sets[0], s.queue.UpdateData());
-    s.convert.Record(s.scheduler, slot.sets[0], extent);
-    s.scheduler.Record([](vk::CommandBuffer cmd) {
+    queue.Acquire(scheduler, 6);
+    queue.AddBuffer(*slot.uniform, 0, sizeof(Params));
+    queue.AddSampledImage(in.color, *point);
+    queue.AddSampledImage(in.depth, *point);
+    queue.AddSampledImage(in.motion, *point);
+    queue.AddImage(*slot.converted.view);
+    queue.AddImage(*slot.ycocg.view);
+    convert.Update(slot.sets[0], queue.UpdateData());
+    convert.Record(scheduler, slot.sets[0], extent);
+    scheduler.Record([](vk::CommandBuffer cmd) {
         const VkMemoryBarrier converted{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                                         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
         cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, converted);
     });
-    s.queue.Acquire(s.scheduler, 6);
-    s.queue.AddBuffer(*slot.uniform, 0, sizeof(Params));
-    s.queue.AddSampledImage(*history.images[1 - next].view, *s.linear);
-    s.queue.AddSampledImage(*slot.converted.view, *s.point);
-    s.queue.AddSampledImage(*slot.ycocg.view, *s.point);
-    s.queue.AddImage(frame.target);
-    s.queue.AddImage(*history.images[next].view);
-    s.upscale.Update(slot.sets[1], s.queue.UpdateData());
-    s.upscale.Record(s.scheduler, slot.sets[1], extent);
-    s.scheduler.Record([](vk::CommandBuffer cmd) {
+    queue.Acquire(scheduler, 6);
+    queue.AddBuffer(*slot.uniform, 0, sizeof(Params));
+    queue.AddSampledImage(*history.images[1 - next].view, *linear);
+    queue.AddSampledImage(*slot.converted.view, *point);
+    queue.AddSampledImage(*slot.ycocg.view, *point);
+    queue.AddImage(in.target);
+    queue.AddImage(*history.images[next].view);
+    upscale.Update(slot.sets[1], queue.UpdateData());
+    // The upscale pass runs over the output: each output pixel gathers the render pixels around
+    // it and its reprojected history.
+    upscale.Record(scheduler, slot.sets[1], output);
+    scheduler.Record([](vk::CommandBuffer cmd) {
         const VkMemoryBarrier complete{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -422,16 +479,8 @@ bool Sgsr2Pass::Record(const Frame& frame, Sgsr2MotionProvider& provider) {
         cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, complete);
     });
-    slot.tick = s.scheduler.CurrentTick();
     history.initialized = true;
     history.next = 1 - next;
-    s.failure = "none";
-    s.last = now;
-    s.last_scale = frame.scale;
-    s.invalidated = ResetReason::None;
-    s.last_reset = reset_reason;
-    s.scheduler.InvalidateState();
-    return true;
 }
 
 } // namespace Vulkan

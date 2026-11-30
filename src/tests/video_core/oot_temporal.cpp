@@ -190,6 +190,42 @@ TEST_CASE("SGSR2 history reset decisions report the actual cause", "[video_core]
     CHECK(std::string_view{ResetName(ResetReason::CameraCut)} == "camera-cut");
 }
 
+TEST_CASE("SGSR2 history follows its output extent as well as the render extent",
+          "[video_core][oot_temporal]") {
+    int channel{};
+    const Stamp same{41, &channel, {960, 540}, true, {960, 540}};
+    Stamp now{42, &channel, {960, 540}, true, {960, 540}};
+    CHECK(StreamResetReason(same, 1, now, 1, ResetReason::None) == ResetReason::None);
+    // Only the output grows (the history is kept at the output): a new history.
+    now.output = {1920, 1080};
+    CHECK(StreamResetReason(same, 1, now, 1, ResetReason::None) == ResetReason::ExtentChange);
+    // A pending invalidation (the setting that caused the change) is reported first.
+    CHECK(StreamResetReason(same, 1, now, 1, ResetReason::SettingChange) ==
+          ResetReason::SettingChange);
+    // Frames at the same render and output extents continue the history.
+    const Stamp upscaled{42, &channel, {960, 540}, true, {1920, 1080}};
+    const Stamp next{43, &channel, {960, 540}, true, {1920, 1080}};
+    CHECK(StreamResetReason(upscaled, 1, next, 1, ResetReason::None) == ResetReason::None);
+    // And back.
+    const Stamp back{44, &channel, {960, 540}, true, {960, 540}};
+    CHECK(StreamResetReason(next, 1, back, 1, ResetReason::None) == ResetReason::ExtentChange);
+    // The inputs' association does not look at the output.
+    const Stamp output{42, &channel, {1920, 1080}, true};
+    const Stamp input{42, &channel, {1920, 1080}, true, {3840, 2160}};
+    CHECK(Association(output, input, input, input) == nullptr);
+}
+
+TEST_CASE("SGSR2 writes 1x to 2x the render resolution on each axis",
+          "[video_core][oot_temporal]") {
+    CHECK(SupportedOutput({960, 540}, {960, 540}));
+    CHECK(SupportedOutput({960, 540}, {1920, 1080}));
+    CHECK(SupportedOutput({1280, 720}, {1920, 1080}));
+    CHECK_FALSE(SupportedOutput({960, 540}, {1921, 1080}));
+    CHECK_FALSE(SupportedOutput({960, 540}, {1920, 1081}));
+    CHECK_FALSE(SupportedOutput({960, 540}, {959, 540}));
+    CHECK_FALSE(SupportedOutput({960, 540}, {960, 539}));
+}
+
 TEST_CASE("SGSR2 Vulkan failures latch once and success clears only an unlatched streak",
           "[video_core][oot_temporal]") {
     FailureLatch state;

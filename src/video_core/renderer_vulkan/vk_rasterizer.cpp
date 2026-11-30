@@ -1872,6 +1872,10 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
                 const VkExtent2D depth_extent{
                     depth_view.IsRescaled() ? resolution.ScaleUp(src.width) : src.width,
                     depth_view.IsRescaled() ? resolution.ScaleUp(src.height) : src.height};
+                // The target's own size: the render resolution while it is scaled like the color.
+                const VkExtent2D output_extent{
+                    target.IsRescaled() ? resolution.ScaleUp(dst.width) : dst.width,
+                    target.IsRescaled() ? resolution.ScaleUp(dst.height) : dst.height};
                 oot_sgsr_host_extent = {extent.width, extent.height};
                 const auto color_handle = color_view.Handle(Shader::TextureType::Color2D);
                 const auto target_handle = target.StorageView(Shader::TextureType::Color2D,
@@ -1897,7 +1901,9 @@ bool RasterizerVulkan::AccelerateOotSgsr2(const Tegra::Engines::Fermi2D::Surface
                         .depth = depth_view.DepthView(),
                         .target = target_handle,
                         .extent = extent,
+                        .output_extent = output_extent,
                         .depth_extent = depth_extent,
+                        .jitter = {},
                         .frame = render_trace_frame,
                         .channel = gpu_memory,
                         .scale = (resolution.up_scale << 16) | resolution.down_shift,

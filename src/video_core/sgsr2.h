@@ -26,6 +26,9 @@ struct Stamp {
     const void* channel{};
     std::array<unsigned, 2> extent{};
     bool present{};
+    /// The size SGSR2 writes and keeps its history at. Only a recorded frame's stamp has one;
+    /// Association does not compare it.
+    std::array<unsigned, 2> output{};
 };
 
 /// Why a frame's color, camera and depth can't be used together with its output, or null.
@@ -95,16 +98,26 @@ constexpr const char* ResetName(ResetReason reason) {
     }
 }
 
+/// SGSR2 writes 1x to 2x the render resolution on each axis: its upscale kernel is made for up to
+/// twice the render resolution.
+inline bool SupportedOutput(std::array<unsigned, 2> render, std::array<unsigned, 2> output) {
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        if (output[axis] < render[axis] || output[axis] > render[axis] * 2)
+            return false;
+    }
+    return true;
+}
+
 /// Why the history can't continue into this frame, judged from where the frames came from: a
-/// pending invalidation, the first frame, or a change of extent, scale, channel or frame. Camera
-/// cuts are the motion provider's to judge.
+/// pending invalidation, the first frame, or a change of extent (render or output), scale,
+/// channel or frame. Camera cuts are the motion provider's to judge.
 inline ResetReason StreamResetReason(const Stamp& before, unsigned before_scale, const Stamp& now,
                                      unsigned scale, ResetReason invalidated) {
     if (!before.present)
         return ResetReason::FirstUse;
     if (invalidated != ResetReason::None)
         return invalidated;
-    if (now.extent != before.extent)
+    if (now.extent != before.extent || now.output != before.output)
         return ResetReason::ExtentChange;
     if (scale != before_scale)
         return ResetReason::ScaleChange;
