@@ -1050,6 +1050,17 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             }
         }
 
+        driverViewModel.missingDriverPath.collect(viewLifecycleOwner) { path ->
+            if (path != null) {
+                Toast.makeText(
+                    requireContext(),
+                    getString(R.string.gpu_driver_missing_fallback, path),
+                    Toast.LENGTH_LONG
+                ).show()
+                driverViewModel.onMissingDriverWarningShown()
+            }
+        }
+
         driverViewModel.onLaunchGame()
     }
 

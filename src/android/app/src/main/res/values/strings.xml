@@ -830,6 +830,7 @@
     <string name="driver_already_installed">Driver already installed</string>
     <string name="installed_label">%1$s (Installed)</string>
     <string name="system_gpu_driver">System GPU driver</string>
+    <string name="gpu_driver_missing_fallback">Saved GPU driver could not be used (missing, unreadable or failed to install): %1$s. Using the system GPU driver.</string>
     <string name="installing_driver">Installing driver…</string>
 
     <!-- GPU driver fetcher -->
