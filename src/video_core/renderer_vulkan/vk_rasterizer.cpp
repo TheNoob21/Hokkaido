@@ -285,20 +285,6 @@ bool IsPrimitiveRestartSupported(const Device& device, VkPrimitiveTopology topol
             (topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
              device.IsPatchListPrimitiveRestartSupported()));
 }
-
-/// Earlier writes must be visible to a dispatch, including its indirect arguments.
-void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
-    static constexpr VkMemoryBarrier READ_BARRIER{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-    };
-    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0, READ_BARRIER);
-}
 } // Anonymous namespace
 
 /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
@@ -2632,7 +2618,7 @@ void RasterizerVulkan::DispatchCompute() {
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
         scheduler.Record([this, pipeline, indirect_buffer = buffer->Handle(),
                           indirect_offset = offset](vk::CommandBuffer cmdbuf) {
-            RecordDispatchBarrier(cmdbuf);
+            scheduler.RecordDispatchBarrier(cmdbuf, true);
             if (!pipeline->IsBound()) {
                 return;
             }
@@ -2655,7 +2641,8 @@ void RasterizerVulkan::DispatchCompute() {
     // Temporal upscaling can record work before the native dispatch.
     const bool barrier_recorded = can_replace;
     if (barrier_recorded) {
-        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrier(cmdbuf); });
+        scheduler.Record(
+            [this](vk::CommandBuffer cmdbuf) { scheduler.RecordDispatchBarrier(cmdbuf, false); });
     }
     const auto* const replacement =
         can_replace && !byte_addressed_shadow && TryOcarinaDlss(*pipeline, true)
@@ -2674,7 +2661,7 @@ void RasterizerVulkan::DispatchCompute() {
 #endif
                       barrier_recorded](vk::CommandBuffer cmdbuf) {
         if (!barrier_recorded) {
-            RecordDispatchBarrier(cmdbuf);
+            scheduler.RecordDispatchBarrier(cmdbuf, false);
         }
 #ifdef EGLANTINE_STREAMLINE
         if (replacement && !replacement->EvaluationFailed()) {

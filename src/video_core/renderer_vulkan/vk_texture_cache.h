@@ -471,6 +471,11 @@ public:
     /// once it ends.
     void MarkResolveShadowsUpToDate() const;
 
+    /// Whether the render pass also writes resolve attachments, which Images() does not list.
+    [[nodiscard]] bool HasResolveAttachments() const noexcept {
+        return num_resolve_shadows != 0;
+    }
+
 private:
     static constexpr size_t NUM_MEMOIZED_RENDER_PASS_VARIANTS = 8;
 

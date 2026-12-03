@@ -30,9 +30,11 @@
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 #include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/dispatch_barrier.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
 #include "video_core/renderer_vulkan/mesh_batch.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/vulkan_common/vulkan_command_watch.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCommon {
@@ -189,6 +191,15 @@ public:
     bool RenderPassHasStores() const {
         return render_pass_has_stores;
     }
+
+    /// Worker thread, inside a recorded command: the barrier before a guest dispatch. It makes
+    /// every earlier write visible to the dispatch, and to its arguments when indirect.
+    void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool indirect);
+
+    /// EDEN_NX2_GPU_FEED_TRACE=1: once a second, what the renderer fed the GPU (submissions,
+    /// passes, draws, dispatches, barriers, push constants and their repeats), the writes each
+    /// guest dispatch barrier had to cover, and the transfer commands by call site.
+    static bool FeedTraceEnabled();
 
     /// A dispatch was recorded: the next render pass must see what it wrote.
     void NoteComputeWrites() {
@@ -602,6 +613,9 @@ private:
 
     void AcquireNewChunk();
 
+    /// Worker thread: logs the GPU feed counters once a second.
+    void ReportFeedTrace();
+
     const Device& device;
     StateTracker& state_tracker;
 
@@ -609,6 +623,8 @@ private:
     FragmentBarrierState fragment_barrier;
     bool render_pass_has_stores{};
     bool compute_writes_pending{};
+    /// The open render pass also writes resolve attachments (the pass end barrier omits them).
+    bool render_pass_has_resolve{};
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
     MeshBatch::RunTracker mesh_runs;
@@ -624,6 +640,28 @@ private:
     };
     BindStats bind_stats;
     LastDrawBinds last_draw_binds;
+
+    /// Worker thread: the writes a guest dispatch barrier must still cover.
+    DispatchBarrierTracker dispatch_barriers;
+    /// Worker thread, EDEN_NX2_GPU_FEED_TRACE.
+    struct FeedTrace {
+        /// What happened since the previous guest dispatch barrier, one bit each: a covered
+        /// render pass end, an uncovered one, a transfer, a transform feedback end, a draw, a
+        /// dispatch.
+        static constexpr u32 NumKinds = 6;
+        std::chrono::steady_clock::time_point last_report{};
+        vk::CommandWatch::Counts reported{};
+        vk::CommandWatch::Counts at_dispatch_barrier{};
+        u64 submits{};
+        u64 scheduler_passes{};
+        u64 dispatch_barriers{};
+        u64 indirect_dispatch_barriers{};
+        u64 need_attachments{};
+        u64 need_transfers{};
+        u64 need_transform_feedback{};
+        std::array<u64, 1U << NumKinds> preceded_by{};
+    };
+    std::unique_ptr<FeedTrace> feed_trace;
     DrawTraceFlag last_draw_flags{};
     std::unique_ptr<CommandPool> command_pool;
 

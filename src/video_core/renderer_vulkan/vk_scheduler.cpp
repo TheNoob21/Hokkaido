@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <algorithm>
 #include <vector>
@@ -185,6 +186,12 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
             LOG_INFO(Render_Vulkan, "DKB gpu_timestamp unsupported: valid_bits={} period_ns={}",
                      trace_timestamp_bits, trace_timestamp_period);
         }
+    }
+
+    if (FeedTraceEnabled()) {
+        feed_trace = std::make_unique<FeedTrace>();
+        feed_trace->last_report = std::chrono::steady_clock::now();
+        vk::CommandWatch::Activate(true);
     }
 
     AcquireNewChunk();
@@ -476,8 +483,12 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         values[i] = clear_values[i];
     }
     const bool after_compute = std::exchange(compute_writes_pending, false);
-    Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
+    render_pass_has_resolve = framebuffer->HasResolveAttachments();
+    Record([this, renderpass, framebuffer_handle, render_area, values, clear_value_count,
             after_compute](vk::CommandBuffer cmdbuf) {
+        if (feed_trace) {
+            ++feed_trace->scheduler_passes;
+        }
         const VkRenderPassBeginInfo renderpass_bi{
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .pNext = nullptr,
@@ -1245,6 +1256,10 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         };
         upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
         upload_cmdbuf.End();
+        if (feed_trace) {
+            ++feed_trace->submits;
+            ReportFeedTrace();
+        }
         bool trace_first_submission{};
         if (trace_gpu_recording) {
             cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *trace_query_pool,
@@ -1363,11 +1378,14 @@ void Scheduler::EndRenderPass()
         query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
         query_cache->NotifySegment(false);
 
-        Record([num_images = num_renderpass_images,
-                       images = renderpass_images,
-                       ranges = renderpass_image_ranges,
-                       has_transform_feedback = device.IsExtTransformFeedbackSupported()](
-                          vk::CommandBuffer cmdbuf) {
+        Record([this, num_images = num_renderpass_images, images = renderpass_images,
+                ranges = renderpass_image_ranges,
+                has_transform_feedback = device.IsExtTransformFeedbackSupported(),
+                has_resolve = render_pass_has_resolve](vk::CommandBuffer cmdbuf) {
+            // The barrier below covers the pass's attachments, not its resolve attachments.
+            const bool covers_pass_ends = vk::CommandWatch::Active() && !has_resolve &&
+                                          dispatch_barriers.PassEndsCovered(
+                                              vk::CommandWatch::ThreadCounts().render_pass_ends);
             std::array<VkImageMemoryBarrier, 9> barriers;
             for (size_t i = 0; i < num_images; ++i) {
                 const VkImageSubresourceRange& range = ranges[i];
@@ -1407,6 +1425,9 @@ void Scheduler::EndRenderPass()
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
+            if (covers_pass_ends) {
+                dispatch_barriers.CoverPassEnds(vk::CommandWatch::ThreadCounts().render_pass_ends);
+            }
             if (has_transform_feedback) {
                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1424,6 +1445,137 @@ void Scheduler::EndRenderPass()
         num_renderpass_images = 0;
     }
 
+
+bool Scheduler::FeedTraceEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_GPU_FEED_TRACE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+namespace {
+DispatchBarrierCounts WatchedCounts() {
+    const vk::CommandWatch::Counts& counts = vk::CommandWatch::ThreadCounts();
+    return {
+        .render_pass_ends = counts.render_pass_ends,
+        .transfers = counts.transfers,
+        .transform_feedback_ends = counts.transform_feedback_ends,
+    };
+}
+} // Anonymous namespace
+
+void Scheduler::RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool indirect) {
+    static constexpr VkMemoryBarrier READ_BARRIER{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+    };
+    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, READ_BARRIER);
+    if (!vk::CommandWatch::Active()) {
+        return;
+    }
+    const DispatchBarrierCounts now = WatchedCounts();
+    if (feed_trace) {
+        FeedTrace& trace = *feed_trace;
+        const DispatchBarrierWrites pending = dispatch_barriers.Pending(now);
+        const vk::CommandWatch::Counts& counts = vk::CommandWatch::ThreadCounts();
+        const vk::CommandWatch::Counts& last = trace.at_dispatch_barrier;
+        const bool pass_ends = counts.render_pass_ends != last.render_pass_ends;
+        const u32 preceded_by = (pass_ends && !pending.attachments ? 1U : 0U) |
+                                (pending.attachments ? 2U : 0U) |
+                                (counts.transfers != last.transfers ? 4U : 0U) |
+                                (pending.transform_feedback ? 8U : 0U) |
+                                (counts.draws != last.draws ? 16U : 0U) |
+                                (counts.dispatches != last.dispatches ? 32U : 0U);
+        ++trace.preceded_by[preceded_by];
+        ++trace.dispatch_barriers;
+        trace.indirect_dispatch_barriers += indirect ? 1 : 0;
+        trace.need_attachments += pending.attachments ? 1 : 0;
+        trace.need_transfers += pending.transfers ? 1 : 0;
+        trace.need_transform_feedback += pending.transform_feedback ? 1 : 0;
+        trace.at_dispatch_barrier = counts;
+    }
+    dispatch_barriers.Cover(now);
+}
+
+void Scheduler::ReportFeedTrace() {
+    FeedTrace& trace = *feed_trace;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - trace.last_report < std::chrono::seconds{1}) {
+        return;
+    }
+    const double seconds = std::chrono::duration<double>(now - trace.last_report).count();
+    trace.last_report = now;
+    const vk::CommandWatch::Counts& counts = vk::CommandWatch::ThreadCounts();
+    const vk::CommandWatch::Counts& last = trace.reported;
+    LOG_INFO(Render_Vulkan,
+             "GPU feed {:.2f} s: submits={} passes={} (all {}) draws={} dispatches={} (guest {}) "
+             "barriers={} pipeline_binds={} push_constants={} repeats={} transfers={}",
+             seconds, trace.submits, trace.scheduler_passes,
+             counts.render_pass_ends - last.render_pass_ends, counts.draws - last.draws,
+             counts.dispatches - last.dispatches, trace.dispatch_barriers,
+             counts.barriers - last.barriers, counts.pipeline_binds - last.pipeline_binds,
+             counts.push_constants - last.push_constants,
+             counts.push_constant_repeats - last.push_constant_repeats,
+             counts.transfers - last.transfers);
+
+    // Preceding work by kind: P covered pass end, A uncovered pass end, T transfer,
+    // X transform feedback, G draw, D dispatch, '-' nothing.
+    std::array<std::pair<u64, u32>, 1U << FeedTrace::NumKinds> kinds{};
+    for (u32 i = 0; i < kinds.size(); ++i) {
+        kinds[i] = {trace.preceded_by[i], i};
+    }
+    std::ranges::sort(kinds, std::greater{});
+    std::string preceded;
+    for (const auto& [count, bits] : kinds) {
+        if (count == 0 || preceded.size() > 160) {
+            break;
+        }
+        std::string name;
+        for (u32 bit = 0; bit < FeedTrace::NumKinds; ++bit) {
+            if ((bits & (1U << bit)) != 0) {
+                name += "PATXGD"[bit];
+            }
+        }
+        preceded += fmt::format(" {}={}", name.empty() ? "-" : name, count);
+    }
+    LOG_INFO(Render_Vulkan,
+             "GPU feed dispatch barriers: {} (indirect {}) must cover: attachment writes {}, "
+             "transfer writes {}, transform feedback {}; preceded by:{}",
+             trace.dispatch_barriers, trace.indirect_dispatch_barriers, trace.need_attachments,
+             trace.need_transfers, trace.need_transform_feedback, preceded);
+
+    std::string sites;
+    u32 listed = 0;
+    for (const vk::CommandWatch::TransferSite& site : vk::CommandWatch::TakeTransferSites()) {
+        if (listed++ == 16) {
+            break;
+        }
+        std::string_view file{site.file};
+        if (const size_t at = file.rfind("src/"); at != std::string_view::npos) {
+            file.remove_prefix(at + 4);
+        }
+        sites += fmt::format(" {}:{} {} n={} {}{}", file, site.line,
+                             vk::CommandWatch::TransferName(site.kind), site.count, site.amount,
+                             vk::CommandWatch::WritesBuffer(site.kind) ? "B" : "tx");
+    }
+    LOG_INFO(Render_Vulkan, "GPU feed transfers by site:{}", sites.empty() ? " none" : sites);
+
+    trace.reported = counts;
+    trace.submits = 0;
+    trace.scheduler_passes = 0;
+    trace.dispatch_barriers = 0;
+    trace.indirect_dispatch_barriers = 0;
+    trace.need_attachments = 0;
+    trace.need_transfers = 0;
+    trace.need_transform_feedback = 0;
+    trace.preceded_by = {};
+}
 
 void Scheduler::AcquireNewChunk() {
     std::scoped_lock rl{reserve_mutex};

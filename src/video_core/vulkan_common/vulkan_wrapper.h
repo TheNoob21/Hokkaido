@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -20,6 +21,7 @@
 
 #include "common/common_types.h"
 #include "video_core/vulkan_common/vulkan.h"
+#include "video_core/vulkan_common/vulkan_command_watch.h"
 
 #ifdef _MSC_VER
 #pragma warning(disable : 26812) // Disable prefer enum class over enum
@@ -1265,6 +1267,9 @@ public:
     }
     void Begin(const VkCommandBufferBeginInfo& begin_info) const {
         Check(dld->vkBeginCommandBuffer(handle, &begin_info));
+        if (CommandWatch::Active()) [[unlikely]] {
+            CommandWatch::Detail::OnBegin();
+        }
     }
 
     void End() const {
@@ -1278,6 +1283,9 @@ public:
 
     void EndRenderPass() const noexcept {
         dld->vkCmdEndRenderPass(handle);
+        if (CommandWatch::Active()) [[unlikely]] {
+            ++CommandWatch::Detail::counts.render_pass_ends;
+        }
     }
 
     void BeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) const noexcept {
@@ -1311,6 +1319,9 @@ public:
 
     void BindPipeline(VkPipelineBindPoint bind_point, VkPipeline pipeline) const noexcept {
         dld->vkCmdBindPipeline(handle, bind_point, pipeline);
+        if (CommandWatch::Active()) [[unlikely]] {
+            CommandWatch::Detail::OnBindPipeline(handle);
+        }
     }
 
     void BindIndexBuffer(VkBuffer buffer, VkDeviceSize offset,
@@ -1330,32 +1341,38 @@ public:
     void Draw(u32 vertex_count, u32 instance_count, u32 first_vertex,
               u32 first_instance) const noexcept {
         dld->vkCmdDraw(handle, vertex_count, instance_count, first_vertex, first_instance);
+        CountDraw();
     }
 
     void DrawIndexed(u32 index_count, u32 instance_count, u32 first_index, u32 vertex_offset,
                      u32 first_instance) const noexcept {
         dld->vkCmdDrawIndexed(handle, index_count, instance_count, first_index, vertex_offset,
                               first_instance);
+        CountDraw();
     }
 
     void DrawIndirect(VkBuffer src_buffer, VkDeviceSize src_offset, u32 draw_count,
                       u32 stride) const noexcept {
         dld->vkCmdDrawIndirect(handle, src_buffer, src_offset, draw_count, stride);
+        CountDraw();
     }
 
     void DrawIndexedIndirect(VkBuffer src_buffer, VkDeviceSize src_offset, u32 draw_count,
                              u32 stride) const noexcept {
         dld->vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
+        CountDraw();
     }
 
     void DrawMeshTasksEXT(u32 group_count_x, u32 group_count_y, u32 group_count_z) const noexcept {
         dld->vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);
+        CountDraw();
     }
 
     void DrawIndirectCount(VkBuffer src_buffer, VkDeviceSize src_offset, VkBuffer count_buffer,
                            VkDeviceSize count_offset, u32 draw_count, u32 stride) const noexcept {
         dld->vkCmdDrawIndirectCount(handle, src_buffer, src_offset, count_buffer, count_offset,
                                     draw_count, stride);
+        CountDraw();
     }
 
     void DrawIndexedIndirectCount(VkBuffer src_buffer, VkDeviceSize src_offset,
@@ -1363,6 +1380,7 @@ public:
                                   u32 stride) const noexcept {
         dld->vkCmdDrawIndexedIndirectCount(handle, src_buffer, src_offset, count_buffer,
                                            count_offset, draw_count, stride);
+        CountDraw();
     }
 
     void DrawIndirectByteCountEXT(u32 instance_count, u32 first_instance, VkBuffer counter_buffer,
@@ -1370,6 +1388,7 @@ public:
                                   u32 stride) {
         dld->vkCmdDrawIndirectByteCountEXT(handle, instance_count, first_instance, counter_buffer,
                                            counter_buffer_offset, counter_offset, stride);
+        CountDraw();
     }
 
     void ClearAttachments(Span<VkClearAttachment> attachments,
@@ -1379,35 +1398,63 @@ public:
     }
 
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
-                         Span<VkImageSubresourceRange> ranges) {
+                         Span<VkImageSubresourceRange> ranges,
+                         std::source_location location = std::source_location::current()) {
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
+        NoteTransfer(CommandWatch::Transfer::ClearColorImage, location, [] { return u64{0}; });
     }
 
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
-                   VkImageLayout dst_layout, Span<VkImageBlit> regions,
-                   VkFilter filter) const noexcept {
+                   VkImageLayout dst_layout, Span<VkImageBlit> regions, VkFilter filter,
+                   std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdBlitImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data(), filter);
+        NoteTransfer(CommandWatch::Transfer::BlitImage, location, [regions] {
+            u64 texels = 0;
+            for (const VkImageBlit& region : regions) {
+                const auto length = [](s32 a, s32 b) {
+                    return static_cast<u64>(a > b ? a - b : b - a);
+                };
+                texels += length(region.dstOffsets[1].x, region.dstOffsets[0].x) *
+                          length(region.dstOffsets[1].y, region.dstOffsets[0].y) *
+                          length(region.dstOffsets[1].z, region.dstOffsets[0].z) *
+                          region.dstSubresource.layerCount;
+            }
+            return texels;
+        });
     }
 
     void ResolveImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
-                      VkImageLayout dst_layout, Span<VkImageResolve> regions) {
+                      VkImageLayout dst_layout, Span<VkImageResolve> regions,
+                      std::source_location location = std::source_location::current()) {
         dld->vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                                regions.data());
+        NoteTransfer(CommandWatch::Transfer::ResolveImage, location, [regions] {
+            u64 texels = 0;
+            for (const VkImageResolve& region : regions) {
+                texels += Texels(region.extent, region.dstSubresource.layerCount);
+            }
+            return texels;
+        });
     }
 
     void Dispatch(u32 x, u32 y, u32 z) const noexcept {
         dld->vkCmdDispatch(handle, x, y, z);
+        CountDispatch();
     }
 
     void DispatchIndirect(VkBuffer indirect_buffer, VkDeviceSize offset) const noexcept {
         dld->vkCmdDispatchIndirect(handle, indirect_buffer, offset);
+        CountDispatch();
     }
 
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
                          Span<VkBufferMemoryBarrier> buffer_barriers,
                          Span<VkImageMemoryBarrier> image_barriers) const noexcept {
+        if (CommandWatch::Active()) [[unlikely]] {
+            ++CommandWatch::Detail::counts.barriers;
+        }
         static constexpr u32 MaxBarriers = 16;
         if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
             buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
@@ -1515,50 +1562,84 @@ public:
                                                 offsets.data());
     }
 
-    void CopyBufferToImage(VkBuffer src_buffer, VkImage dst_image, VkImageLayout dst_image_layout,
-                           Span<VkBufferImageCopy> regions) const noexcept {
+    void CopyBufferToImage(
+        VkBuffer src_buffer, VkImage dst_image, VkImageLayout dst_image_layout,
+        Span<VkBufferImageCopy> regions,
+        std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdCopyBufferToImage(handle, src_buffer, dst_image, dst_image_layout, regions.size(),
                                     regions.data());
+        NoteTransfer(CommandWatch::Transfer::CopyBufferToImage, location,
+                     [regions] { return ImageCopyTexels(regions); });
     }
 
-    void CopyBuffer(VkBuffer src_buffer, VkBuffer dst_buffer,
-                    Span<VkBufferCopy> regions) const noexcept {
+    void CopyBuffer(
+        VkBuffer src_buffer, VkBuffer dst_buffer, Span<VkBufferCopy> regions,
+        std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdCopyBuffer(handle, src_buffer, dst_buffer, regions.size(), regions.data());
+        NoteTransfer(CommandWatch::Transfer::CopyBuffer, location, [regions] {
+            u64 bytes = 0;
+            for (const VkBufferCopy& region : regions) {
+                bytes += region.size;
+            }
+            return bytes;
+        });
     }
 
     void CopyImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
-                   VkImageLayout dst_layout, Span<VkImageCopy> regions) const noexcept {
+                   VkImageLayout dst_layout, Span<VkImageCopy> regions,
+                   std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdCopyImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data());
+        NoteTransfer(CommandWatch::Transfer::CopyImage, location, [regions] {
+            u64 texels = 0;
+            for (const VkImageCopy& region : regions) {
+                texels += Texels(region.extent, region.dstSubresource.layerCount);
+            }
+            return texels;
+        });
     }
 
-    void CopyImageToBuffer(VkImage src_image, VkImageLayout src_layout, VkBuffer dst_buffer,
-                           Span<VkBufferImageCopy> regions) const noexcept {
+    void CopyImageToBuffer(
+        VkImage src_image, VkImageLayout src_layout, VkBuffer dst_buffer,
+        Span<VkBufferImageCopy> regions,
+        std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdCopyImageToBuffer(handle, src_image, src_layout, dst_buffer, regions.size(),
                                     regions.data());
+        // Texels, not bytes: the wrapper does not know the image's format.
+        NoteTransfer(CommandWatch::Transfer::CopyImageToBuffer, location,
+                     [regions] { return ImageCopyTexels(regions); });
     }
 
-    void CopyQueryPoolResults(VkQueryPool query_pool, u32 first_query, u32 query_count,
-                              VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize stride,
-                              VkQueryResultFlags flags) const noexcept {
+    void CopyQueryPoolResults(
+        VkQueryPool query_pool, u32 first_query, u32 query_count, VkBuffer dst_buffer,
+        VkDeviceSize dst_offset, VkDeviceSize stride, VkQueryResultFlags flags,
+        std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdCopyQueryPoolResults(handle, query_pool, first_query, query_count, dst_buffer,
                                        dst_offset, stride, flags);
+        NoteTransfer(CommandWatch::Transfer::CopyQueryPoolResults, location,
+                     [query_count, stride] { return u64{query_count} * stride; });
     }
 
-    void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
-                    u32 data) const noexcept {
+    void FillBuffer(
+        VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size, u32 data,
+        std::source_location location = std::source_location::current()) const noexcept {
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
+        NoteTransfer(CommandWatch::Transfer::FillBuffer, location,
+                     [size] { return size == VK_WHOLE_SIZE ? u64{0} : u64{size}; });
     }
 
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, u32 offset, u32 size,
                        const void* values) const noexcept {
+        if (CommandWatch::Active()) [[unlikely]] {
+            CommandWatch::Detail::OnPushConstants(handle, layout, flags, offset, size, values);
+        }
         dld->vkCmdPushConstants(handle, layout, flags, offset, size, values);
     }
 
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, const T& data) const noexcept {
-        dld->vkCmdPushConstants(handle, layout, flags, 0, u32(sizeof(T)), std::addressof(data));
+        PushConstants(layout, flags, 0, u32(sizeof(T)), std::addressof(data));
     }
 
     void SetViewport(u32 first, Span<VkViewport> viewports) const noexcept {
@@ -1764,6 +1845,9 @@ public:
                                  const VkDeviceSize* counter_buffer_offsets) const noexcept {
         dld->vkCmdEndTransformFeedbackEXT(handle, first_counter_buffer, counter_buffers_count,
                                           counter_buffers, counter_buffer_offsets);
+        if (CommandWatch::Active()) [[unlikely]] {
+            ++CommandWatch::Detail::counts.transform_feedback_ends;
+        }
     }
 
     void BeginConditionalRenderingEXT(
@@ -1790,6 +1874,38 @@ public:
     }
 
 private:
+    static void CountDraw() noexcept {
+        if (CommandWatch::Active()) [[unlikely]] {
+            ++CommandWatch::Detail::counts.draws;
+        }
+    }
+
+    static void CountDispatch() noexcept {
+        if (CommandWatch::Active()) [[unlikely]] {
+            ++CommandWatch::Detail::counts.dispatches;
+        }
+    }
+
+    template <typename Amount>
+    static void NoteTransfer(CommandWatch::Transfer kind, const std::source_location& location,
+                             Amount&& amount) noexcept {
+        if (CommandWatch::Active()) [[unlikely]] {
+            CommandWatch::Detail::OnTransfer(kind, amount(), location);
+        }
+    }
+
+    static u64 Texels(const VkExtent3D& extent, u32 layers) noexcept {
+        return u64{extent.width} * extent.height * extent.depth * layers;
+    }
+
+    static u64 ImageCopyTexels(Span<VkBufferImageCopy> regions) noexcept {
+        u64 texels = 0;
+        for (const VkBufferImageCopy& region : regions) {
+            texels += Texels(region.imageExtent, region.imageSubresource.layerCount);
+        }
+        return texels;
+    }
+
     VkCommandBuffer handle;
     const DeviceDispatch* dld;
 };

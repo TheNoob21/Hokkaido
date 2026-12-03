@@ -241,6 +241,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_scheduler.cpp
     renderer_vulkan/vk_scheduler.h
     renderer_vulkan/fragment_barrier_state.h
+    renderer_vulkan/dispatch_barrier.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
     renderer_vulkan/mesh_batch.h
@@ -275,6 +276,9 @@ add_library(video_core STATIC
     vulkan_common/vulkan_surface.h
     vulkan_common/vulkan_wrapper.cpp
     vulkan_common/vulkan_wrapper.h
+    vulkan_common/vulkan_command_watch.cpp
+    vulkan_common/vulkan_command_watch.h
+    vulkan_common/push_constant_cache.h
     vulkan_common/nsight_aftermath_tracker.cpp
     vulkan_common/aftermath_dump.h
     vulkan_common/nsight_aftermath_tracker.h
