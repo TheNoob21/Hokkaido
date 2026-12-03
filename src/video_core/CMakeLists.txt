@@ -242,6 +242,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_scheduler.h
     renderer_vulkan/fragment_barrier_state.h
     renderer_vulkan/dispatch_barrier.h
+    renderer_vulkan/runtime_switch.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
     renderer_vulkan/mesh_batch.h

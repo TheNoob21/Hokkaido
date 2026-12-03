@@ -40,7 +40,8 @@ struct Counts {
     u64 barriers{};
     u64 pipeline_binds{};
     u64 push_constants{};
-    u64 push_constant_repeats{}; ///< wrote the bytes the range already held
+    u64 push_constant_repeats{};  ///< wrote the bytes the range already held
+    u64 push_constants_skipped{}; ///< repeats left out (SetSkipPushConstants)
 };
 
 /// One call site of a transfer command: how often it recorded and how much it moved (bytes for
@@ -58,8 +59,10 @@ extern std::atomic<bool> active;
 inline thread_local Counts counts;
 
 void OnTransfer(Transfer kind, u64 amount, const std::source_location& location);
-void OnPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout, VkShaderStageFlags stages,
-                     u32 offset, u32 size, const void* values);
+/// True when the push must not be recorded: a repeat, with skipping on.
+[[nodiscard]] bool OnPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout,
+                                   VkShaderStageFlags stages, u32 offset, u32 size,
+                                   const void* values);
 void OnBegin();
 void OnBindPipeline(VkCommandBuffer cmdbuf);
 } // namespace Detail
@@ -67,6 +70,10 @@ void OnBindPipeline(VkCommandBuffer cmdbuf);
 /// Turns the watch on, before the threads that record commands start using it.
 /// trace_transfer_sites also keeps per call site transfer counts (TakeTransferSites).
 void Activate(bool trace_transfer_sites);
+
+/// While on (and the watch is active), vk::CommandBuffer leaves out a push constant write of the
+/// bytes its range already holds in the command buffer.
+void SetSkipPushConstants(bool skip);
 
 [[nodiscard]] inline bool Active() noexcept {
     return Detail::active.load(std::memory_order_relaxed);

@@ -58,3 +58,31 @@ TEST_CASE("DispatchBarrierTracker: another pass end before it stays pending",
     REQUIRE_FALSE(tracker.Pending(counts).attachments);
     REQUIRE(tracker.PassEndsCovered(counts.render_pass_ends));
 }
+
+TEST_CASE("NarrowDispatchBarrier: the full barrier's stages, shader writes only",
+          "[video_core][vulkan]") {
+    const auto masks = Vulkan::NarrowDispatchBarrier({}, true);
+    REQUIRE(masks.src_stages == Vulkan::FULL_DISPATCH_BARRIER.src_stages);
+    REQUIRE(masks.dst_stages == Vulkan::FULL_DISPATCH_BARRIER.dst_stages);
+    REQUIRE(masks.src_access == VK_ACCESS_SHADER_WRITE_BIT);
+    REQUIRE(masks.dst_access == VK_ACCESS_MEMORY_READ_BIT);
+}
+
+TEST_CASE("NarrowDispatchBarrier: pending writes are named", "[video_core][vulkan]") {
+    const auto transfers = Vulkan::NarrowDispatchBarrier({.transfers = true}, true);
+    REQUIRE(transfers.src_access == (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT));
+
+    const auto attachments = Vulkan::NarrowDispatchBarrier({.attachments = true}, true);
+    REQUIRE(attachments.src_access ==
+            (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT));
+
+    const auto feedback = Vulkan::NarrowDispatchBarrier({.transform_feedback = true}, true);
+    REQUIRE(feedback.src_access ==
+            (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+             VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT));
+
+    // Transform feedback writes without the extension: every write, as the full barrier.
+    const auto unknown = Vulkan::NarrowDispatchBarrier({.transform_feedback = true}, false);
+    REQUIRE(unknown.src_access == VK_ACCESS_MEMORY_WRITE_BIT);
+}

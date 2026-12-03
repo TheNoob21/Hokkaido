@@ -1631,7 +1631,10 @@ public:
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, u32 offset, u32 size,
                        const void* values) const noexcept {
         if (CommandWatch::Active()) [[unlikely]] {
-            CommandWatch::Detail::OnPushConstants(handle, layout, flags, offset, size, values);
+            if (CommandWatch::Detail::OnPushConstants(handle, layout, flags, offset, size,
+                                                      values)) {
+                return;
+            }
         }
         dld->vkCmdPushConstants(handle, layout, flags, offset, size, values);
     }

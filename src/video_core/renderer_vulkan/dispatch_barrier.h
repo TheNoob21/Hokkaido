@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/common_types.h"
+#include "video_core/vulkan_common/vulkan.h"
 
 namespace Vulkan {
 
@@ -23,6 +24,57 @@ struct DispatchBarrierWrites {
     bool transfers{};
     bool transform_feedback{};
 };
+
+/// One VkMemoryBarrier and its stages.
+struct DispatchBarrierMasks {
+    VkPipelineStageFlags src_stages{};
+    VkPipelineStageFlags dst_stages{};
+    VkAccessFlags src_access{};
+    VkAccessFlags dst_access{};
+};
+
+/// Every earlier write of graphics, compute and transfer work, visible to every read of a dispatch
+/// and of later indirect commands.
+constexpr DispatchBarrierMasks FULL_DISPATCH_BARRIER{
+    .src_stages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                  VK_PIPELINE_STAGE_TRANSFER_BIT,
+    .dst_stages = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    .src_access = VK_ACCESS_MEMORY_WRITE_BIT,
+    .dst_access = VK_ACCESS_MEMORY_READ_BIT,
+};
+
+/// The barrier before a guest dispatch that names only the writes still pending. Its stages are
+/// the full barrier's, so it orders the same work: everything earlier before the dispatch and
+/// every later command's indirect argument stage and the stages after it. Shader writes are
+/// always named; transfer, attachment and transform feedback writes only when one is pending
+/// (attachment writes are otherwise visible through the scheduler's pass end barrier, the others
+/// through an earlier dispatch barrier).
+constexpr DispatchBarrierMasks NarrowDispatchBarrier(const DispatchBarrierWrites& pending,
+                                                     bool transform_feedback_supported) {
+    DispatchBarrierMasks masks{
+        .src_stages = FULL_DISPATCH_BARRIER.src_stages,
+        .dst_stages = FULL_DISPATCH_BARRIER.dst_stages,
+        .src_access = VK_ACCESS_SHADER_WRITE_BIT,
+        .dst_access = VK_ACCESS_MEMORY_READ_BIT,
+    };
+    if (pending.transfers) {
+        masks.src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    if (pending.attachments) {
+        masks.src_access |=
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    if (pending.transform_feedback) {
+        if (!transform_feedback_supported) {
+            // Not expected without the extension; name every write rather than guess.
+            masks.src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+        } else {
+            masks.src_access |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                                VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        }
+    }
+    return masks;
+}
 
 /// Which writes the next guest dispatch's barrier must cover. Lives on the thread that records
 /// the command buffer, in recording order.

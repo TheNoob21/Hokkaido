@@ -2616,9 +2616,10 @@ void RasterizerVulkan::DispatchCompute() {
         scheduler.RequestOutsideRenderPassOperationContext();
         scheduler.NoteComputeWrites();
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
+        const bool narrow_barrier = scheduler.NarrowDispatchBarrier();
         scheduler.Record([this, pipeline, indirect_buffer = buffer->Handle(),
-                          indirect_offset = offset](vk::CommandBuffer cmdbuf) {
-            scheduler.RecordDispatchBarrier(cmdbuf, true);
+                          indirect_offset = offset, narrow_barrier](vk::CommandBuffer cmdbuf) {
+            scheduler.RecordDispatchBarrier(cmdbuf, true, narrow_barrier);
             if (!pipeline->IsBound()) {
                 return;
             }
@@ -2655,13 +2656,15 @@ void RasterizerVulkan::DispatchCompute() {
     const bool barrier_recorded = false;
     scheduler.TraceComputePipeline(pipeline->ShaderHash());
 #endif
+    // The barrier recorded ahead of temporal upscaling stays full.
+    const bool narrow_barrier = !barrier_recorded && scheduler.NarrowDispatchBarrier();
     scheduler.Record([this, pipeline, dim, byte_addressed_shadow, bind = std::move(deferred_bind),
 #ifdef EGLANTINE_STREAMLINE
                       replacement,
 #endif
-                      barrier_recorded](vk::CommandBuffer cmdbuf) {
+                      barrier_recorded, narrow_barrier](vk::CommandBuffer cmdbuf) {
         if (!barrier_recorded) {
-            scheduler.RecordDispatchBarrier(cmdbuf, false);
+            scheduler.RecordDispatchBarrier(cmdbuf, false, narrow_barrier);
         }
 #ifdef EGLANTINE_STREAMLINE
         if (replacement && !replacement->EvaluationFailed()) {

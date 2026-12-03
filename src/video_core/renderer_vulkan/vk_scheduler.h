@@ -33,6 +33,7 @@
 #include "video_core/renderer_vulkan/dispatch_barrier.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
 #include "video_core/renderer_vulkan/mesh_batch.h"
+#include "video_core/renderer_vulkan/runtime_switch.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_command_watch.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -192,9 +193,15 @@ public:
         return render_pass_has_stores;
     }
 
+    /// Owner thread, before recording a guest dispatch: whether its barrier may be narrowed
+    /// (EDEN_NX2_NARROW_DISPATCH_BARRIER=1, or EDEN_NX2_NARROW_DISPATCH_BARRIER_FILE=<path> while
+    /// that file exists). Pass the answer to RecordDispatchBarrier.
+    bool NarrowDispatchBarrier();
+
     /// Worker thread, inside a recorded command: the barrier before a guest dispatch. It makes
-    /// every earlier write visible to the dispatch, and to its arguments when indirect.
-    void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool indirect);
+    /// every earlier write visible to the dispatch, and to its arguments when indirect. Narrowed,
+    /// it names only the writes still pending.
+    void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool indirect, bool narrow = false);
 
     /// EDEN_NX2_GPU_FEED_TRACE=1: once a second, what the renderer fed the GPU (submissions,
     /// passes, draws, dispatches, barriers, push constants and their repeats), the writes each
@@ -643,6 +650,10 @@ private:
 
     /// Worker thread: the writes a guest dispatch barrier must still cover.
     DispatchBarrierTracker dispatch_barriers;
+    RuntimeSwitch narrow_dispatch_barrier_switch{"EDEN_NX2_NARROW_DISPATCH_BARRIER"};
+    /// EDEN_NX2_SKIP_PUSH_CONST=1 (or _FILE=<path>): vk::CommandBuffer skips a push constant
+    /// write of the bytes its range already holds in the command buffer.
+    RuntimeSwitch skip_push_constants_switch{"EDEN_NX2_SKIP_PUSH_CONST"};
     /// Worker thread, EDEN_NX2_GPU_FEED_TRACE.
     struct FeedTrace {
         /// What happened since the previous guest dispatch barrier, one bit each: a covered
@@ -659,6 +670,7 @@ private:
         u64 need_attachments{};
         u64 need_transfers{};
         u64 need_transform_feedback{};
+        u64 narrowed{};
         std::array<u64, 1U << NumKinds> preceded_by{};
     };
     std::unique_ptr<FeedTrace> feed_trace;

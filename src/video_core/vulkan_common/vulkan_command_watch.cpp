@@ -16,6 +16,7 @@ std::atomic<bool> active{false};
 
 namespace {
 std::atomic<bool> g_trace_transfer_sites{false};
+std::atomic<bool> g_skip_push_constants{false};
 /// Command buffer begins on every thread: a command buffer can begin on one thread and be
 /// recorded on another, so each thread's push constant cache checks this instead.
 std::atomic<u64> g_begin_count{0};
@@ -26,6 +27,10 @@ thread_local std::vector<TransferSite> t_transfer_sites;
 void Activate(bool trace_transfer_sites) {
     g_trace_transfer_sites.store(trace_transfer_sites, std::memory_order_relaxed);
     Detail::active.store(true, std::memory_order_relaxed);
+}
+
+void SetSkipPushConstants(bool skip) {
+    g_skip_push_constants.store(skip, std::memory_order_relaxed);
 }
 
 void Detail::OnTransfer(Transfer kind, u64 amount, const std::source_location& location) {
@@ -46,13 +51,20 @@ void Detail::OnTransfer(Transfer kind, u64 amount, const std::source_location& l
     t_transfer_sites.push_back({file, line, kind, 1, amount});
 }
 
-void Detail::OnPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout,
+bool Detail::OnPushConstants(VkCommandBuffer cmdbuf, VkPipelineLayout layout,
                              VkShaderStageFlags stages, u32 offset, u32 size, const void* values) {
     ++counts.push_constants;
-    if (t_push_constants.Push(g_begin_count.load(std::memory_order_relaxed), cmdbuf, layout, stages,
-                              offset, size, values)) {
-        ++counts.push_constant_repeats;
+    // A skipped push leaves the cache as it is: the range already holds these bytes.
+    if (!t_push_constants.Push(g_begin_count.load(std::memory_order_relaxed), cmdbuf, layout,
+                               stages, offset, size, values)) {
+        return false;
     }
+    ++counts.push_constant_repeats;
+    if (!g_skip_push_constants.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    ++counts.push_constants_skipped;
+    return true;
 }
 
 void Detail::OnBegin() {

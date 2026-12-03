@@ -191,7 +191,11 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     if (FeedTraceEnabled()) {
         feed_trace = std::make_unique<FeedTrace>();
         feed_trace->last_report = std::chrono::steady_clock::now();
-        vk::CommandWatch::Activate(true);
+    }
+    if (feed_trace || narrow_dispatch_barrier_switch.Requested() ||
+        skip_push_constants_switch.Requested()) {
+        vk::CommandWatch::Activate(feed_trace != nullptr);
+        vk::CommandWatch::SetSkipPushConstants(skip_push_constants_switch.On());
     }
 
     AcquireNewChunk();
@@ -1244,6 +1248,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     EndPendingOperations();
     InvalidateState();
     work_since_flush = 0;
+    if (skip_push_constants_switch.Requested()) {
+        vk::CommandWatch::SetSkipPushConstants(skip_push_constants_switch.On());
+    }
 
     const u64 signal_value = master_semaphore->NextTick();
     RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,
@@ -1465,24 +1472,31 @@ DispatchBarrierCounts WatchedCounts() {
 }
 } // Anonymous namespace
 
-void Scheduler::RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool indirect) {
-    static constexpr VkMemoryBarrier READ_BARRIER{
+bool Scheduler::NarrowDispatchBarrier() {
+    return narrow_dispatch_barrier_switch.On() && vk::CommandWatch::Active();
+}
+
+void Scheduler::RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool indirect, bool narrow) {
+    const bool watched = vk::CommandWatch::Active();
+    const DispatchBarrierCounts now = watched ? WatchedCounts() : DispatchBarrierCounts{};
+    const DispatchBarrierWrites pending = dispatch_barriers.Pending(now);
+    const DispatchBarrierMasks masks =
+        narrow && watched
+            ? Vulkan::NarrowDispatchBarrier(pending, device.IsExtTransformFeedbackSupported())
+            : FULL_DISPATCH_BARRIER;
+    const VkMemoryBarrier barrier{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        .srcAccessMask = masks.src_access,
+        .dstAccessMask = masks.dst_access,
     };
-    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0, READ_BARRIER);
-    if (!vk::CommandWatch::Active()) {
+    cmdbuf.PipelineBarrier(masks.src_stages, masks.dst_stages, 0, barrier);
+    if (!watched) {
         return;
     }
-    const DispatchBarrierCounts now = WatchedCounts();
     if (feed_trace) {
         FeedTrace& trace = *feed_trace;
-        const DispatchBarrierWrites pending = dispatch_barriers.Pending(now);
+        trace.narrowed += narrow ? 1 : 0;
         const vk::CommandWatch::Counts& counts = vk::CommandWatch::ThreadCounts();
         const vk::CommandWatch::Counts& last = trace.at_dispatch_barrier;
         const bool pass_ends = counts.render_pass_ends != last.render_pass_ends;
@@ -1515,13 +1529,15 @@ void Scheduler::ReportFeedTrace() {
     const vk::CommandWatch::Counts& last = trace.reported;
     LOG_INFO(Render_Vulkan,
              "GPU feed {:.2f} s: submits={} passes={} (all {}) draws={} dispatches={} (guest {}) "
-             "barriers={} pipeline_binds={} push_constants={} repeats={} transfers={}",
+             "barriers={} pipeline_binds={} push_constants={} repeats={} skipped={} "
+             "transfers={}",
              seconds, trace.submits, trace.scheduler_passes,
              counts.render_pass_ends - last.render_pass_ends, counts.draws - last.draws,
              counts.dispatches - last.dispatches, trace.dispatch_barriers,
              counts.barriers - last.barriers, counts.pipeline_binds - last.pipeline_binds,
              counts.push_constants - last.push_constants,
              counts.push_constant_repeats - last.push_constant_repeats,
+             counts.push_constants_skipped - last.push_constants_skipped,
              counts.transfers - last.transfers);
 
     // Preceding work by kind: P covered pass end, A uncovered pass end, T transfer,
@@ -1545,10 +1561,11 @@ void Scheduler::ReportFeedTrace() {
         preceded += fmt::format(" {}={}", name.empty() ? "-" : name, count);
     }
     LOG_INFO(Render_Vulkan,
-             "GPU feed dispatch barriers: {} (indirect {}) must cover: attachment writes {}, "
-             "transfer writes {}, transform feedback {}; preceded by:{}",
-             trace.dispatch_barriers, trace.indirect_dispatch_barriers, trace.need_attachments,
-             trace.need_transfers, trace.need_transform_feedback, preceded);
+             "GPU feed dispatch barriers: {} (indirect {}, narrowed {}) must cover: attachment "
+             "writes {}, transfer writes {}, transform feedback {}; preceded by:{}",
+             trace.dispatch_barriers, trace.indirect_dispatch_barriers, trace.narrowed,
+             trace.need_attachments, trace.need_transfers, trace.need_transform_feedback,
+             preceded);
 
     std::string sites;
     u32 listed = 0;
@@ -1574,6 +1591,7 @@ void Scheduler::ReportFeedTrace() {
     trace.need_attachments = 0;
     trace.need_transfers = 0;
     trace.need_transform_feedback = 0;
+    trace.narrowed = 0;
     trace.preceded_by = {};
 }
 
