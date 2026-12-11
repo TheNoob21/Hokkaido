@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -31,7 +32,9 @@
 #include "video_core/dma_pusher.h"
 #include "video_core/command_fetch_order.h"
 #include "video_core/control/channel_state.h"
+#include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
+#include "video_core/engines/kepler_memory.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
@@ -461,6 +464,7 @@ bool DmaPusher::Step() {
 
     if (prefetch_size > 0) {
         const std::span<const CommandHeader> commands{command_list.prefetch_command_list};
+        NoteEntry(0, commands, "prefetched");
         command_resume_offset +=
             ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
         if (puller.HasPendingAcquire()) {
@@ -585,12 +589,14 @@ bool DmaPusher::Step() {
                 header.size};
             RecordParsedEntry(header, commands);
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Submitted);
+            NoteEntry(header.addr, commands, "submitted");
             command_resume_offset += ProcessCommands(commands, 0);
         } else if (use_safe) {
             Tegra::Memory::GpuGuestMemory<Tegra::CommandHeader, Tegra::Memory::GuestMemoryFlags::SafeRead>headers(memory_manager, dma_state.dma_get, header.size, &command_headers);
             const std::span<const CommandHeader> commands{headers.data(), headers.size()};
             RecordParsedEntry(header, commands);
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Safe);
+            NoteEntry(header.addr, commands, "safe");
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
         } else if (bool pending = false;
@@ -604,6 +610,7 @@ bool DmaPusher::Step() {
             const std::span<const CommandHeader> commands{command_headers.data(), header.size};
             RecordParsedEntry(header, commands);
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Copy);
+            NoteEntry(header.addr, commands, "copy");
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
         } else {
@@ -612,6 +619,7 @@ bool DmaPusher::Step() {
             const std::span<const CommandHeader> commands{headers.data(), headers.size()};
             RecordParsedEntry(header, commands);
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Slow);
+            NoteEntry(header.addr, commands, "slow");
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);
         }
@@ -736,6 +744,10 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
             default:
                 break;
             }
+            noted_headers[noted_header_count++ % noted_headers.size()] = command_header.argument;
+            if (dma_state.method_count != 0 && IsBadHeader()) [[unlikely]] {
+                ReportBadHeader(word_offset + index);
+            }
             index++;
         }
         if (puller.HasPendingAcquire()) {
@@ -806,6 +818,93 @@ void DmaPusher::SetState(const CommandHeader& command_header) {
     dma_state.method_count = command_header.method_count;
 }
 
+
+void DmaPusher::NoteEntry(GPUVAddr address, std::span<const CommandHeader> commands,
+                          const char* source) {
+    NotedEntry& entry = noted_entries[noted_entry_count++ % noted_entries.size()];
+    entry.address = address;
+    entry.source = source;
+    entry.size = static_cast<u32>(commands.size());
+    entry.resume_word = static_cast<u32>(command_resume_offset);
+    entry.state = dma_state;
+    entry.split_method_end = split_method_end;
+    const size_t edge = std::min(commands.size(), NotedEntry::EdgeWords);
+    std::memcpy(entry.first.data(), commands.data(), edge * sizeof(u32));
+    if (commands.size() > NotedEntry::EdgeWords) {
+        std::memcpy(entry.last.data(), commands.data() + commands.size() - edge,
+                    edge * sizeof(u32));
+    }
+}
+
+bool DmaPusher::IsBadHeader() const {
+    const u32 method = dma_state.method;
+    if (subchannels[dma_state.subchannel] == nullptr) {
+        return false; // ReportUnboundSubchannel
+    }
+    if (method >= 0x1000) {
+        return true;
+    }
+    if (method >= 0xD00) {
+        return false; // Macro registers and shadow scratch
+    }
+    switch (subchannel_type[dma_state.subchannel]) {
+    case Engines::EngineTypes::KeplerMemory:
+        // Falcon, render enable and render enable override methods
+        return method >= Engines::KeplerMemory::Regs::NUM_REGS && !(method <= 0x9F) &&
+               !(method >= 0x555 && method <= 0x557) && method != 0x651;
+    case Engines::EngineTypes::Fermi2D:
+        // MME DMA write barrier
+        return method >= Engines::Fermi2D::Regs::NUM_REGS && method != 0x37B;
+    default:
+        return false;
+    }
+}
+
+void DmaPusher::ReportBadHeader(size_t word) {
+    static std::atomic<u32> reported{};
+    if (reported.load(std::memory_order_relaxed) >= 8 || reported.fetch_add(1) >= 8) {
+        return;
+    }
+    std::string headers;
+    const u64 num_headers = std::min<u64>(noted_header_count, noted_headers.size());
+    for (u64 i = noted_header_count - num_headers; i < noted_header_count; ++i) {
+        headers += fmt::format(" {:08x}", noted_headers[i % noted_headers.size()]);
+    }
+    LOG_WARNING(HW_GPU,
+                "Bad method header on ch {}: method {:#x}, sub {}, {} words, at word {} of its "
+                "entry, entry {} of {} in its list; suspensions {}, parked {}; last headers:{}",
+                channel_state.bind_id, dma_state.method, dma_state.subchannel,
+                dma_state.method_count, word, dma_pushbuffer_subindex,
+                dma_pushbuffer.empty() ? 0 : dma_pushbuffer.front().command_lists.size(),
+                suspensions.load(std::memory_order_relaxed), parked_methods.size(), headers);
+
+    const u64 num_entries = std::min<u64>(noted_entry_count, noted_entries.size());
+    for (u64 i = noted_entry_count - num_entries; i < noted_entry_count; ++i) {
+        const NotedEntry& entry = noted_entries[i % noted_entries.size()];
+        const size_t edge = std::min<size_t>(entry.size, NotedEntry::EdgeWords);
+        const bool has_last = entry.size > NotedEntry::EdgeWords;
+        // Guest memory against the words parsed. A difference means the game (or the GPU) wrote
+        // there since. A "copy" entry's words may not have reached guest memory yet.
+        const auto compare = [&](size_t offset, const std::array<u32, 8>& parsed) {
+            std::array<u32, NotedEntry::EdgeWords> now{};
+            memory_manager.ReadBlockUnsafe(entry.address + offset * sizeof(u32), now.data(),
+                                           edge * sizeof(u32));
+            return !std::equal(now.begin(), now.begin() + edge, parsed.begin());
+        };
+        const bool differs = entry.address != 0 &&
+                             (compare(0, entry.first) ||
+                              (has_last && compare(entry.size - edge, entry.last)));
+        LOG_WARNING(HW_GPU,
+                    "  entry {:#x}+{} {} from word {}, continues method {:#x} sub {} ({} left{}) "
+                    "split at {:#x}; memory {}: {:08x}{}{:08x}",
+                    entry.address, entry.size, entry.source, entry.resume_word, entry.state.method,
+                    entry.state.subchannel, entry.state.method_count,
+                    entry.state.non_incrementing ? ", same method" : "", entry.split_method_end,
+                    entry.address == 0 ? "unknown" : differs ? "differs now" : "same now",
+                    fmt::join(std::span{entry.first}.first(edge), " "), has_last ? " ... " : "",
+                    fmt::join(std::span{entry.last}.first(has_last ? edge : 0), " "));
+    }
+}
 
 void DmaPusher::WatchArgument(u32 method, u32 argument) const {
     const u32 watch = semaphore_watch;

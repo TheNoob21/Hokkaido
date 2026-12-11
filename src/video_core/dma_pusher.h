@@ -244,6 +244,16 @@ private:
     void CallMultiMethod(const u32* base_start, u32 num_methods);
     [[nodiscard]] bool WantsSegment() const;
     void ReportUnboundSubchannel();
+    /// Keeps what the entry about to be parsed holds and where it was read from, for
+    /// ReportBadHeader. `commands` is the whole entry, `address` 0 for a prefetched list.
+    void NoteEntry(GPUVAddr address, std::span<const CommandHeader> commands, const char* source);
+    /// Whether no game is known to use the method just set on its engine: past the methods a
+    /// class can have, or a 2D or inline upload method behind the register file that NVIDIA's
+    /// class headers don't list either. Most likely the header is a data word of a stream out
+    /// of step.
+    [[nodiscard]] bool IsBadHeader() const;
+    /// Logs the bad header parsed last with the headers and entries before it.
+    void ReportBadHeader(size_t word);
     void WatchArgument(u32 method, u32 argument) const;
 
 public:
@@ -310,6 +320,25 @@ public:
     Control::ChannelState& channel_state;
 
     DmaState dma_state{};
+
+    /// An entry as parsed, for ReportBadHeader: the words are copied before parsing, as most
+    /// entries are read in place and the game may write them again.
+    struct NotedEntry {
+        static constexpr size_t EdgeWords = 8;
+
+        GPUVAddr address;
+        const char* source;
+        u32 size;
+        u32 resume_word;          ///< Where parsing starts: not 0 after a suspension
+        DmaState state;           ///< Before the entry: the method it continues, if any
+        GPUVAddr split_method_end;
+        std::array<u32, EdgeWords> first; ///< The first words
+        std::array<u32, EdgeWords> last;  ///< The last words, of entries longer than `first`
+    };
+    std::array<NotedEntry, 8> noted_entries{};
+    u64 noted_entry_count{};
+    std::array<u32, 8> noted_headers{}; ///< The last method headers, as parsed
+    u64 noted_header_count{};
 
     // Switch 2: methods whose data continues in a later GPFIFO entry, set aside while other
     // command buffers run (NVN interleaves several, so more than one can be pending).
