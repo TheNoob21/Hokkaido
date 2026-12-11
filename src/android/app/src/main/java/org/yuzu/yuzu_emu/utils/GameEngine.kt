@@ -17,6 +17,7 @@ import org.yuzu.yuzu_emu.features.settings.model.StringSetting
 import org.yuzu.yuzu_emu.features.settings.utils.SettingsFile
 import org.yuzu.yuzu_emu.model.Game
 import java.io.File
+import kotlinx.serialization.json.Json
 
 /**
  * Which engine runs a game: Hokkaido's emulator, or Banana Native (game code natively, NVN on Vulkan),
@@ -183,10 +184,25 @@ object GameEngine {
         emulate: () -> Unit
     ): Boolean {
         val engine = ui ?: return false
-        val path = filePath(game) ?: return false
+        val path = filePath(game) ?: libraryCopy(activity, game)?.let { filePath(it) } ?: return false
         val (driver, window) = gameSettings(game, useCustom)
         engine.launch(activity, path, game.title, driver, game.saveDir, window, emulate)
         return true
+    }
+
+    /**
+     * The same game in Hokkaido's game list, for a launch from a link Banana Native can't read as a path
+     * (a frontend's file provider, ES-DE: issue #47); null when the list has none with a readable path.
+     */
+    private fun libraryCopy(context: Context, game: Game): Game? {
+        if (game.programId.isEmpty()) {
+            return null
+        }
+        val stored = PreferenceManager.getDefaultSharedPreferences(context)
+            .getStringSet(GameHelper.KEY_GAMES, emptySet()) ?: return null
+        return stored.asSequence()
+            .mapNotNull { runCatching { Json.decodeFromString<Game>(it) }.getOrNull() }
+            .firstOrNull { it.programId == game.programId && filePath(it) != null }
     }
 
     /**

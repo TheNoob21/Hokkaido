@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Hokkaido contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Banana Native (https://git.eden-emu.dev/moceure/BananaNative, MIT) built into Hokkaido. Its Android
+// Banana Native (https://git.eden-emu.dev/Wick3dPhant0m/BananaNative, MIT) built into Hokkaido. Its Android
 // sources come from upstream/ (tools/android/sync_bananative.sh copies them and applies patches/); its
 // native libraries and assets come from the matching release APK (UPSTREAM.txt),
 // so Hokkaido's build needs none of Banana Native's own toolchain. -PbananaApk=<file> (or BANANA_APK)

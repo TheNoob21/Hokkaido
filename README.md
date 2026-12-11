@@ -16,7 +16,7 @@ Hokkaido is a Nintendo Switch 2 emulator for Android, maintained by [pavelgajdo]
 
 Hokkaido was called Lichii for Android until version 0.5.0. Installed copies update in place and keep their games, saves and settings.
 
-Since 0.7.0 Hokkaido has two engines. Next to its own emulator it carries [Banana Native](https://git.eden-emu.dev/moceure/BananaNative), which runs a game's code natively on the phone instead of emulating it. You pick the engine per game, and both share Hokkaido's screens, GPU driver, saves and settings.
+Since 0.7.0 Hokkaido has two engines. Next to its own emulator it carries [Banana Native](https://git.eden-emu.dev/Wick3dPhant0m/BananaNative), which runs a game's code natively on the phone instead of emulating it. You pick the engine per game, and both share Hokkaido's screens, GPU driver, saves and settings.
 
 This is an independent, experimental project. It is not affiliated with Nintendo or with the projects it builds on.
 
@@ -135,6 +135,6 @@ More documentation, inherited from upstream: [build guide](docs/Build.md), [codi
 
 Hokkaido continues the work of [Lichii](https://github.com/zortos293/Lichii) by Zortos and of Eglantine, Eden, yuzu and Sudachi, and their contributors, including Eglantine's original developer Camille LaVey. Lichii artwork by YOB (yobslab).
 
-[Banana Native](https://git.eden-emu.dev/moceure/BananaNative) is by moceure and its contributors (MIT licence), led from 30 November 2026 by Wick3dPhant0m, based on [nxnative](https://github.com/seedds/nxnative) by seedds. Its frame generation uses Lossless Scaling's LSFG through Eden's port (GPL-3.0). Original copyright notices and third-party licenses are retained.
+[Banana Native](https://git.eden-emu.dev/Wick3dPhant0m/BananaNative) is by moceure and its contributors (MIT licence), led from 30 November 2026 by Wick3dPhant0m, based on [nxnative](https://github.com/seedds/nxnative) by seedds. Its frame generation uses Lossless Scaling's LSFG through Eden's port (GPL-3.0). Original copyright notices and third-party licenses are retained.
 
 See [LICENSE.txt](LICENSE.txt) and the source files for the applicable license terms.

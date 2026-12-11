@@ -54,7 +54,7 @@ unzip -q -o "$apk" 'classes*.dex' -d "$work"
 
 cat > "$module/UPSTREAM.txt" <<EOF
 # The Banana Native release this module embeds (tools/android/sync_bananative.sh writes this file).
-repo = https://git.eden-emu.dev/moceure/BananaNative
+repo = https://git.eden-emu.dev/Wick3dPhant0m/BananaNative
 tag = $tag
 commit = $(git -C "$repo" rev-parse "$tag^{commit}")
 apk_url = $url

@@ -1,6 +1,6 @@
 # The Banana Native release this module embeds (tools/android/sync_bananative.sh writes this file).
-repo = https://git.eden-emu.dev/moceure/BananaNative
+repo = https://git.eden-emu.dev/Wick3dPhant0m/BananaNative
 tag = v0.3.55-preview
 commit = 98a9d0b419b640292b6bf050d9ee3538c33f3b35
-apk_url = https://git.eden-emu.dev/moceure/BananaNative/releases/download/v0.3.55-preview/banana-native-v0.3.55-preview.apk
+apk_url = https://git.eden-emu.dev/Wick3dPhant0m/BananaNative/releases/download/v0.3.55-preview/banana-native-v0.3.55-preview.apk
 apk_sha256 = 2a80095256c597b01d1576a45a6d5d8e5adcf917e3e556f79705ab3d25253757

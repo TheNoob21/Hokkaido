@@ -386,6 +386,11 @@ private:
     VkImage oot_4k_guest_present{};
 #endif
     u64 render_trace_frame = 0;
+    /// The vertex stream strides the vertex input was last recorded with, and the streams its
+    /// attributes read: without extended dynamic state only the vertex input gives the host the
+    /// strides (UpdateVertexInput).
+    std::array<u32, Maxwell::NumVertexArrays> input_strides{};
+    u32 input_stride_streams{};
     /// EDEN_NX2_FRAMESKIP=<n> (2 to 4): one frame in n is drawn, the others only run their
     /// compute work, copies and queries.
     /// EDEN_NX2_FRAMESKIP_PARTS picks what a dropped frame skips: any of draws, clears and

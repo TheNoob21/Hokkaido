@@ -5092,7 +5092,23 @@ void RasterizerVulkan::UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& 
 
 void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
     auto& dirty{maxwell3d->dirty.flags};
-    if (!dirty[Dirty::VertexInput] && !dirty[VideoCommon::Dirty::VertexBuffers]) {
+    const bool vertex_input_dirty = dirty[Dirty::VertexInput];
+    const bool vertex_buffers_dirty = dirty[VideoCommon::Dirty::VertexBuffers];
+    bool record = vertex_input_dirty || vertex_buffers_dirty;
+    if (!record && !device.IsExtExtendedDynamicStateSupported()) {
+        // Without extended dynamic state the vertex buffer binds carry no strides: only the vertex
+        // input gives them to the host. A stride written alone raises only the vertex buffer flags,
+        // which the buffer cache consumed when it bound this draw's buffers (Pokopia's shadow
+        // casters differ only in stride, and were drawn with the stride of the caster before).
+        for (u32 streams = input_stride_streams; streams != 0; streams &= streams - 1) {
+            const u32 stream = static_cast<u32>(std::countr_zero(streams));
+            if (regs.vertex_streams[stream].stride.Value() != input_strides[stream]) {
+                record = true;
+                break;
+            }
+        }
+    }
+    if (!record) {
         return;
     }
     dirty[Dirty::VertexInput] = false;
@@ -5101,12 +5117,20 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
     const u32 max_bindings = static_cast<u32>(
         std::min<size_t>(Maxwell::NumVertexArrays, device.GetMaxVertexInputBindings()));
     VideoCommon::VertexInputKey key{.num_attributes = max_attributes, .num_bindings = max_bindings};
+    // The strides and streams are kept for the check above on every record, not only when the
+    // state is built: a cached state is recorded without BuildVertexInput.
+    input_stride_streams = 0;
     for (u32 index = 0; index < max_attributes; ++index) {
         key.attributes[index] = regs.vertex_attrib_format[index].hex;
+        const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
+        if (!attribute.constant && attribute.buffer < max_bindings) {
+            input_stride_streams |= 1U << attribute.buffer;
+        }
     }
     for (u32 binding = 0; binding < max_bindings; ++binding) {
         const auto& stream = regs.vertex_streams[binding];
         key.strides[binding] = stream.stride.Value();
+        input_strides[binding] = key.strides[binding];
         key.divisors[binding] = stream.frequency;
         key.instanced |= (regs.vertex_stream_instances.IsInstancingEnabled(binding) ? 1U : 0U)
                          << binding;

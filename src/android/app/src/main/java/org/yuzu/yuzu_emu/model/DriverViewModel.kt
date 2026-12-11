@@ -108,6 +108,15 @@ class DriverViewModel : ViewModel() {
         previousDriverPath = StringSetting.DRIVER_PATH.getString()
     }
 
+    private fun isSameFile(listed: String, saved: String): Boolean {
+        if (saved.isEmpty()) {
+            return false
+        }
+        return listed == saved || runCatching {
+            File(listed).canonicalPath == File(saved).canonicalPath
+        }.getOrDefault(false)
+    }
+
     fun onOpenDriverManager(game: Game?) {
         activeGame = game
         if (game != null) {
@@ -273,15 +282,6 @@ class DriverViewModel : ViewModel() {
         if (path !in warnedMissingDriverPaths) {
             _missingDriverPath.value = path
         }
-    }
-
-    private fun isSameFile(listed: String, saved: String): Boolean {
-        if (saved.isEmpty()) {
-            return false
-        }
-        return listed == saved || runCatching {
-            File(listed).canonicalPath == File(saved).canonicalPath
-        }.getOrDefault(false)
     }
 
     fun onMissingDriverWarningShown() {
