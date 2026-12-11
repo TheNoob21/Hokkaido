@@ -8,6 +8,7 @@
 
 #include "common/algorithm.h"
 #include "common/assert.h"
+#include "common/logging.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
@@ -63,11 +64,32 @@ void State::ProcessData(const u32* data, size_t num_data) {
         }
         return;
     }
-    std::span<const u8> read_buffer(reinterpret_cast<const u8*>(data), num_data * sizeof(u32));
-    ProcessData(read_buffer);
+    const std::span<const u8> read_buffer(reinterpret_cast<const u8*>(data),
+                                          num_data * sizeof(u32));
+    if (write_offset == 0 && read_buffer.size() >= copy_size) {
+        ProcessData(read_buffer);
+        return;
+    }
+    // The upload's words come in several runs: collect them until it is complete.
+    const size_t count = std::min<size_t>(read_buffer.size(), copy_size - write_offset);
+    if (count == 0) {
+        return;
+    }
+    std::memcpy(inner_buffer.data() + write_offset, read_buffer.data(), count);
+    write_offset += static_cast<u32>(count);
+    if (write_offset == copy_size) {
+        ProcessData(inner_buffer);
+    }
 }
 
 void State::ProcessData(std::span<const u8> read_buffer) {
+    const u64 upload_size = u64{regs.line_length_in} * regs.line_count;
+    if (read_buffer.size() < upload_size) {
+        // The registers ask for more than was sent: don't read past the data.
+        LOG_DEBUG(HW_GPU, "Dropping an inline upload of {} bytes with only {} sent", upload_size,
+                  read_buffer.size());
+        return;
+    }
     const GPUVAddr address{regs.dest.Address()};
     if (is_linear) {
         for (size_t line = 0; line < regs.line_count; ++line) {
