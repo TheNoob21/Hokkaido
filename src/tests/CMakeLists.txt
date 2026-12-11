@@ -131,6 +131,7 @@ add_executable(tests
     video_core/native_indirect_reset.cpp
     video_core/native_qmd.cpp
     video_core/fast_draw.cpp
+    video_core/engine_register_bounds.cpp
     video_core/gpu_command_safety.cpp
     video_core/syncpoint_actions.cpp
     video_core/nx2_video_render.cpp
